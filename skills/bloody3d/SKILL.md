@@ -9,7 +9,7 @@ A text script goes in; closed solids, pictures and measurements come out. The pr
 
 ## Start
 
-- Shell: `bloody3d spec` prints the whole language on one page. Read it before the first script; it resembles OpenSCAD and Python but is neither. If the program is not found, look for `bloody3d.exe` in the project folder, then ask the user where it is.
+- Shell: `bloody3d spec` prints the whole language on one page. Read it before the first script; it resembles OpenSCAD and Python but is neither. If the program is not found, look for `bloody3d.exe` in the project folder, then ask the user where it is, or whether to install it as described at https://github.com/sylvanismm/bloody3d#install.
 - MCP: the server sends that page itself. The tools are `eval`, `inspect`, `render` and `export`. Parts stay from call to call, so begin a new model with `reset: true`.
 - `bloody3d` alone, `open` and `view` run until the user closes them. Do not start them yourself.
 

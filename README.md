@@ -246,3 +246,7 @@ For other programs, with the full path if `bloody3d` is not on the PATH:
 To work on bloody3d itself, run `blood check`, `blood lint` and `blood test`.
 
 The script language follows a subset of [Sculta](https://github.com/wrong-nebula/sculta)'s pipe syntax. The code here is written from scratch, and none of Sculta's is included.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,313 @@
+/// A CPU renderer for previews: orthographic, two-sided depth buffer, 2x2 supersampling.
+namespace bloody3d
+
+@derive(Copy, Eq)
+pub enum View {
+    Front
+    Right
+    Top
+    Iso
+    Quad
+    /// Whole degrees around the subject from the front, toward +X, and up from the ground.
+    Orbit(i64, i64)
+}
+
+pub fn View.parse(name: str) -> View fails { Error } {
+    match name {
+        "front" => .Front
+        "right" => .Right
+        "top" => .Top
+        "iso" => .Iso
+        "quad" => .Quad
+        _ => {
+            let bad = "unknown view '$name'; use quad, iso, front, right, top, or two whole numbers of degrees like 40,20 (around, up)"
+            let at = name.split(",")
+            if at.len() != 2 { fail Error { msg: bad } }
+            let around = std.num.parse_i64(at[0].trim()) catch { _ => fail Error { msg: bad } }
+            let above = std.num.parse_i64(at[1].trim()) catch { _ => fail Error { msg: bad } }
+            if around < -360 || around > 360 || above < -89 || above > 89 { fail Error { msg: "a view turns at most 360 degrees and tilts at most 89" } }
+            .Orbit(around, above)
+        }
+    }
+}
+
+/// What one sample sees, in 12 bytes: its height toward the camera, its normal as the camera sees it
+/// (x, and y with the sign of z in its lowest bit), and its material; `mat` 0 is the background.
+@derive(Copy)
+pub struct Px { z: f32, nx: i16, ny: i16, mat: u32 }
+
+pub const NOTHING: Px = Px { z: -1.0e30, nx: 0, ny: 0, mat: 0 }
+
+pub fn Px.of(z: f32, n: V3, mat: u32) -> Px {
+    let y = std.f64.round(std.f64.clamp(n.y, -1.0, 1.0) * 16383.0).to_i64() * 2 + (if n.z < 0.0 { 1 } else { 0 })
+    Px { z, nx: std.f64.round(std.f64.clamp(n.x, -1.0, 1.0) * 32767.0).to_i16(), ny: y.to_i16(), mat }
+}
+
+@inline
+pub fn Px.normal(p: Px) -> V3 {
+    let x = p.nx.to_f64() / 32767.0
+    let q = p.ny.to_i64()
+    let y = ((q - (q & 1)) / 2).to_f64() / 16383.0
+    let z = std.f64.sqrt(std.f64.max(0.0, 1.0 - x * x - y * y))
+    v3(x, y, if (q & 1) == 1 { 0.0 - z } else { z })
+}
+
+/// Camera axes: screen right, screen up, and toward the viewer.
+pub fn View.axes(v: View) -> (V3, V3, V3) {
+    match v {
+        .Front => (v3(1.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, -1.0, 0.0))
+        .Right => (v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0), v3(1.0, 0.0, 0.0))
+        .Top => (v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0), v3(0.0, 0.0, 1.0))
+        _ => {
+            if v is .Orbit(around, above) { return orbit_axes(around.to_f64(), above.to_f64()) }
+            let back = v3(0.62, -1.0, 0.75).unit()
+            let right = v3(0.0, 0.0, 1.0).cross(back).unit()
+            (right, back.cross(right), back)
+        }
+    }
+}
+
+/// Camera axes for degrees around the subject from the front and up from the ground.
+pub fn orbit_axes(around: f64, above: f64) -> (V3, V3, V3) {
+    let (sa, ca) = sin_cos_deg(around)
+    let (se, ce) = sin_cos_deg(above)
+    let back = v3(sa * ce, 0.0 - ca * ce, se)
+    let right = v3(0.0, 0.0, 1.0).cross(back).unit()
+    (right, back.cross(right), back)
+}
+
+/// An orthographic camera: its axes, the point in them that is at the middle of the picture, and
+/// the number of pixels for one unit of length.
+@derive(Copy)
+pub struct Sight { pub right: V3, pub up: V3, pub back: V3, pub mid: V3, pub scale: f64 }
+
+/// A camera that fits the `shown` range of the model's parts into a picture of `w` by `h`. Its
+/// middle is measured from the model's origin.
+pub fn Sight.fit(axes: (V3, V3, V3), model: Model, shown: (u64, u64), w: u64, h: u64) -> Sight {
+    let (right, up, back) = axes
+    let inf = std.f64.INFINITY
+    let lo = v3(inf, inf, inf)
+    let hi = v3(0.0 - inf, 0.0 - inf, 0.0 - inf)
+    for i in model.first_point[shown.0].to_u64()..model.first_point[shown.1].to_u64() {
+        let v = model.at(i)
+        let q = v3(v.dot(right), v.dot(up), v.dot(back))
+        lo = lo.min(q)
+        hi = hi.max(q)
+    }
+    let scale = 0.86 * std.f64.min(w.to_f64() / (hi.x - lo.x), h.to_f64() / (hi.y - lo.y))
+    Sight { right, up, back, mid: lo.add(hi).mul(0.5), scale }
+}
+
+/// The part of a picture to draw in: its left top corner and its size.
+@derive(Copy)
+pub struct Tile { pub x: u64 = 0, pub y: u64 = 0, pub w: u64, pub h: u64 }
+
+/// Renders a square PNG. `Quad` shows front, right (top row), top and iso (bottom row).
+pub fn render_png(parts: Vec<Part>, view: View, size: u64, focus: str = "") -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if size < 64 || size > 2048 { fail Error { msg: "image size must be 64 to 2048" } }
+    if parts.is_empty() { fail Error { msg: "nothing to render" } }
+    let shown = framed(parts, focus)?
+    let model = Model.of(parts)
+    let rows = Rows.new(size, size)
+    let half = size / 2
+    let tiles: Vec<(View, u64, u64, u64)> = if view == .Quad { [(View.Front, 0, 0, half), (View.Right, half, 0, half), (View.Top, 0, half, half), (View.Iso, half, half, half)] } else { [(view, 0, 0, size)] }
+    for t in tiles {
+        let sight = Sight.fit(t.0.axes(), model, shown, t.3, t.3)
+        draw_model(model, sight, 2, Tile { x: t.1, y: t.2, w: t.3, h: t.3 }, mut rows)
+    }
+    Rows.png(move rows)
+}
+
+/// Picture rows drawn at a time. Each thread keeps samples for this many rows, so fewer rows use
+/// less memory; too few and more triangles are looked at twice.
+const BAND: u64 = 4
+
+/// Draws the model into `rows`, with `detail` by `detail` samples for each pixel.
+priv fn draw_model(model: Model, sight: Sight, detail: u64, tile: Tile, mut rows: Rows) needs { std.tasks.Tasks } {
+    let w = tile.w * detail
+    let h = tile.h * detail
+    let scale = sight.scale * detail.to_f64()
+    let spots: Vec<f32> = Vec.with_capacity(model.points.len())
+    for i in 0..model.points.len() / 3 {
+        let v = model.at(i)
+        spots.push((w.to_f64() * 0.5 + (v.dot(sight.right) - sight.mid.x) * scale).to_f32())
+        spots.push((h.to_f64() * 0.5 - (v.dot(sight.up) - sight.mid.y) * scale).to_f32())
+        spots.push(((v.dot(sight.back) - sight.mid.z) * scale).to_f32())
+    }
+    let up_cam = v3(sight.right.z, sight.up.z, sight.back.z)
+    let share = 1.0 / (detail * detail).to_f64()
+    let (starts, list) = strip_lists(model, [], spots, BAND * detail, tile.y * detail, (rows.h + BAND - 1) / BAND)
+    let bytes = srgb_table()
+    let stride = rows.stride()
+    std.tasks.par_for_chunks_mut(mut rows.bytes, stride * BAND) { band, mut out =>
+        let from = std.num.max(band * BAND, tile.y) - tile.y
+        let to = std.num.min(band * BAND + out.len() / stride, tile.y + tile.h)
+        if to <= tile.y + from { return }
+        to -= tile.y
+        // One more sample row than is shown, because outlines look at the row below.
+        let tall = std.num.min(to * detail + 1, h) - from * detail
+        let buf = sample_rows(model, list[starts[band].to_u64()..starts[band + 1].to_u64()], spots, w, from * detail, tall, sight.right, sight.up, sight.back, false)
+        for y in from..to {
+            for x in 0..tile.w {
+                let sum = v3(0.0, 0.0, 0.0)
+                for k in 0..detail * detail {
+                    let sx = x * detail + k % detail
+                    let sy = y * detail + k / detail
+                    let at = (sy - from * detail) * w + sx
+                    let px = buf[at]
+                    let color = if px.mat == 0 {
+                        let g = 0.90 - 0.14 * y.to_f64() / tile.h.to_f64()
+                        v3(g * 0.98, g * 0.99, g)
+                    } else { shade(px, model.mats[px.mat.to_u64()], up_cam) }
+                    if (sx + 1 < w && is_edge(px, buf[at + 1])) || (sy + 1 < h && is_edge(px, buf[at + w])) { color = color.mul(0.3) }
+                    sum = sum.add(color)
+                }
+                let o = (tile.y + y - band * BAND) * stride + pixel_at(tile.x + x)
+                out[o] = table_srgb(bytes, sum.x * share)
+                out[o + 1] = table_srgb(bytes, sum.y * share)
+                out[o + 2] = table_srgb(bytes, sum.z * share)
+            }
+        }
+    }
+}
+
+/// The screen rows of strip `k` that a triangle covers, if it faces the camera: `spots` holds x, y
+/// and z of each point on the screen.
+@inline
+priv fn strip_span(model: Model, spots: Vec<f32>, t: u64, tall: f64, offset: f64, last: f64) -> Option<(u64, u64)> {
+    let ia = model.corners[t * 3].to_u64() * 3
+    let ib = model.corners[t * 3 + 1].to_u64() * 3
+    let ic = model.corners[t * 3 + 2].to_u64() * 3
+    let ax = spots[ia].to_f64()
+    let ay = spots[ia + 1].to_f64()
+    let bx = spots[ib].to_f64()
+    let by = spots[ib + 1].to_f64()
+    let cx = spots[ic].to_f64()
+    let cy = spots[ic + 1].to_f64()
+    // Screen Y points down, so triangles facing the viewer have a negative area here.
+    if !((bx - ax) * (cy - ay) - (by - ay) * (cx - ax) < 0.0) { return .None }
+    // A strip also needs the row below it, for outlines.
+    let from = std.f64.floor((std.f64.min(ay, std.f64.min(by, cy)) + offset - 1.0) / tall)
+    let to = std.f64.floor((std.f64.max(ay, std.f64.max(by, cy)) + offset) / tall)
+    if to < 0.0 || from > last { return .None }
+    .Some((std.f64.max(from, 0.0).to_u64(), std.f64.min(to, last).to_u64()))
+}
+
+/// The triangles that face the camera, sorted into strips of `tall` sample rows when the picture
+/// starts `offset` rows into the first: strip k's are `list[starts[k]..starts[k + 1]]`, as numbers
+/// of 4 bytes. Parts whose entry in `hidden` is true are left out; an empty list hides none.
+pub fn strip_lists(model: Model, hidden: Vec<bool>, spots: Vec<f32>, tall: u64, offset: u64, strips: u64) -> (Vec<u32>, Vec<u32>) {
+    let starts: Vec<u32> = Vec.filled(strips + 1, 0u32)
+    let last = strips.to_f64() - 1.0
+    // Counted first, so the list is made once at its full size.
+    for pass in 0..2 {
+        let list: Vec<u32> = if pass == 0 { [] } else { Vec.filled(starts[strips].to_u64(), 0u32) }
+        let fill = starts.clone()
+        for i in 0..model.names.len() {
+            if i < hidden.len() && hidden[i] { continue }
+            for t in model.first_tri[i].to_u64()..model.first_tri[i + 1].to_u64() {
+                let .Some((from, to)) = strip_span(model, spots, t, tall.to_f64(), offset.to_f64(), last) else { continue }
+                for k in from..=to {
+                    if pass == 0 { starts[k + 1] += 1 } else {
+                        list[fill[k].to_u64()] = t.to_u32()
+                        fill[k] += 1
+                    }
+                }
+            }
+        }
+        if pass == 0 {
+            for k in 0..strips { starts[k + 1] += starts[k] }
+        } else { return (starts, list) }
+    }
+    (starts, [])
+}
+
+/// What each sample of the rows from `first_row` sees, drawing the triangles numbered in `tris`.
+/// With `clear`, glass covers only one sample in four, and the others see through it.
+pub fn sample_rows(model: Model, tris: [u32], spots: Vec<f32>, w: u64, first_row: u64, rows: u64, right: V3, up: V3, back: V3, clear: bool) -> Vec<Px> {
+    let top = first_row.to_f32()
+    let buf: Vec<Px> = Vec.filled(w * rows, NOTHING)
+    for t32 in tris {
+        let t = t32.to_u64()
+        let ia = model.corners[t * 3].to_u64() * 3
+        let ib = model.corners[t * 3 + 1].to_u64() * 3
+        let ic = model.corners[t * 3 + 2].to_u64() * 3
+        let a = v3(spots[ia].to_f64(), (spots[ia + 1] - top).to_f64(), spots[ia + 2].to_f64())
+        let b = v3(spots[ib].to_f64(), (spots[ib + 1] - top).to_f64(), spots[ib + 2].to_f64())
+        let c = v3(spots[ic].to_f64(), (spots[ic + 1] - top).to_f64(), spots[ic + 2].to_f64())
+        draw_tri(mut buf, w, rows, model.looks[t].to_u32(), a, b, c, model.normals[t * 3], model.normals[t * 3 + 1], model.normals[t * 3 + 2], right, up, back, clear && model.is_glass(t))
+    }
+    buf
+}
+
+priv fn draw_tri(mut buf: Vec<Px>, w: u64, rows: u64, mat: u32, a: V3, b: V3, c: V3, pa: u32, pb: u32, pc: u32, right: V3, up: V3, back: V3, sparse: bool) {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    if std.f64.max(a.x, std.f64.max(b.x, c.x)) < 0.0 || std.f64.min(a.x, std.f64.min(b.x, c.x)) > w.to_f64() { return }
+    let lim = w.to_f64() - 1.0
+    let x0 = std.f64.max(0.0, std.f64.floor(std.f64.min(a.x, std.f64.min(b.x, c.x)))).to_u64()
+    let x1 = std.f64.min(lim, std.f64.ceil(std.f64.max(a.x, std.f64.max(b.x, c.x)))).to_u64()
+    let y0 = std.f64.max(0.0, std.f64.floor(std.f64.min(a.y, std.f64.min(b.y, c.y)))).to_u64()
+    let y1 = std.f64.min(rows.to_f64() - 1.0, std.f64.ceil(std.f64.max(a.y, std.f64.max(b.y, c.y)))).to_u64()
+    if std.f64.max(a.y, std.f64.max(b.y, c.y)) < 0.0 || std.f64.min(a.y, std.f64.min(b.y, c.y)) > rows.to_f64() { return }
+    let na = unpack_normal(pa)
+    let nb = unpack_normal(pb)
+    let nc = unpack_normal(pc)
+    let inv = 1.0 / area
+    for y in y0..=y1 {
+        let py = y.to_f64() + 0.5
+        for x in x0..=x1 {
+            if sparse && (x % 2 != 0 || y % 2 != 0) { continue }
+            let px = x.to_f64() + 0.5
+            let wa = ((c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x)) * inv
+            let wb = ((a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x)) * inv
+            let wc = 1.0 - wa - wb
+            // The small allowance keeps rounding from opening gaps between neighbors.
+            if wa < -1e-9 || wb < -1e-9 || wc < -1e-9 { continue }
+            let z = (a.z * wa + b.z * wb + c.z * wc).to_f32()
+            let at = y * w + x
+            if z <= buf[at].z { continue }
+            let n = na.mul(wa).add(nb.mul(wb)).add(nc.mul(wc)).unit()
+            buf[at] = Px.of(z, v3(n.dot(right), n.dot(up), n.dot(back)), mat)
+        }
+    }
+}
+
+/// Outlines: silhouettes, sharp creases and steps in depth.
+priv fn is_edge(a: Px, b: Px) -> bool {
+    if (a.mat == 0) != (b.mat == 0) { return true }
+    if a.mat == 0 { return false }
+    let na = a.normal()
+    let nb = b.normal()
+    if na.dot(nb) < 0.8 { return true }
+    // A surface seen at a slant changes depth quickly without being an edge.
+    let slope = 1.0 / std.f64.max(0.05, std.f64.min(na.z, nb.z))
+    std.f64.abs(a.z.to_f64() - b.z.to_f64()) > 4.0 + 3.0 * slope
+}
+
+pub fn shade(px: Px, m: Material, up: V3) -> V3 {
+    let n = px.normal()
+    let base = v3(m.r, m.g, m.b)
+    let key = v3(-0.45, 0.60, 0.66)
+    let fill = v3(0.75, 0.15, 0.55)
+    let lit = 0.30 + 0.12 * n.dot(up) + 0.62 * std.f64.max(0.0, n.dot(key)) + 0.18 * std.f64.max(0.0, n.dot(fill))
+    let half = key.add(v3(0.0, 0.0, 1.0)).unit()
+    let gloss = 1.0 - m.roughness
+    let spec = std.f64.pow(std.f64.max(0.0, n.dot(half)), 4.0 + 120.0 * gloss * gloss) * (0.05 + 0.75 * gloss * gloss)
+    // Metals have nothing real to reflect here, so they mirror a simple bright sky and dark floor.
+    let bounce = n.mul(2.0 * n.z).sub(v3(0.0, 0.0, 1.0))
+    let sky = 0.28 + 0.85 * std.f64.smoothstep(-0.35, 0.75, bounce.dot(up))
+    let body = base.mul(lit * (1.0 - m.metallic) + (0.45 * lit + 0.55 * sky) * m.metallic)
+    let tint = v3(1.0, 1.0, 1.0).mul(1.0 - m.metallic).add(base.mul(m.metallic))
+    body.add(tint.mul(spec))
+}
+
+/// `to_srgb` worked out ahead for every step from 0 to 1, which is much quicker for whole pictures.
+pub fn srgb_table() -> Vec<u8> { [to_srgb(i.to_f64() / 16383.0) for i in 0u64..16384] }
+@inline
+pub fn table_srgb(table: Vec<u8>, x: f64) -> u8 { table[(std.f64.clamp(x, 0.0, 1.0) * 16383.0 + 0.5).to_u64()] }
+
+pub fn to_srgb(x: f64) -> u8 {
+    let c = std.f64.clamp(x, 0.0, 1.0)
+    let s = if c <= 0.0031308 { c * 12.92 } else { 1.055 * std.f64.pow(c, 1.0 / 2.4) - 0.055 }
+    (s * 255.0 + 0.5).to_u8()
+}

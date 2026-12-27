@@ -1,0 +1,38 @@
+namespace bloody3d
+
+test "files have the right headers and sizes" {
+    provide { std.tasks.PoolTasks } {
+        let parts: Vec<Part> = [Part { name: "a\"b", mesh: box(1.0, 1.0, 1.0, 0.0)? }]
+        let stl = write_stl(parts)
+        assert stl.len() == 84 + 12 * 50 && stl[80] == 12
+        let glb = encode_as("x.glb", parts, Shot { view: .Iso, size: 64 })?
+        assert glb.len() % 4 == 0 && glb[0] == 'g' && glb[8].to_u64() + glb[9].to_u64() * 256 == glb.len()
+        let png = encode_as("x.png", parts, Shot { view: .Iso, size: 64 })?
+        assert png[1] == 'P' && png[2] == 'N'
+        assert (try encode_as("x.obj", parts, Shot { view: .Iso, size: 64 })).is_err()
+        assert (try encode_as("x.png", parts, Shot { view: .Iso, size: 63 })).is_err()
+        assert (try encode_as("x.glb", [], Shot { view: .Iso, size: 64 })).is_err()
+        // The checks alone refuse just what making the file would.
+        for bad in [("x.obj", 0u64, 64u64, ""), ("x.png", 0, 63, ""), ("x.png", 0, 2049, ""), ("x.png", 8, 95, ""), ("x.png", 5000, 960, ""), ("x.png", 0, 64, "nope")] {
+            let shot = Shot { view: .Iso, samples: bad.1, size: bad.2, focus: bad.3 }
+            assert (try check_out(bad.0, parts, shot)).is_err() && (try encode_as(bad.0, parts, shot)).is_err()
+        }
+        check_out("x.png", parts, Shot { view: .Iso, samples: 4, size: 96 })?
+    }
+}
+
+test "exports cannot leave the project folder" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("b3d")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        std.sys.Fs.make_dir_all(t.join("proj/sub"))?
+        std.sys.Fs.make_dir_all(t.join("project2"))?
+        let home = std.sys.Fs.resolve(t.join("proj"))?
+        assert inside(home, "a.glb")?.starts_with(home)
+        assert inside(home, "sub/../b.png")?.starts_with(home)
+        assert inside(home, "$home/sub/c.stl")?.starts_with(home)
+        for bad in ["../a.glb", "sub/../../a.glb", "..\\a.glb", "../project2/a.glb", "C:/Windows/a.glb", "/a.glb", "a.txt:b.glb", ""] {
+            assert (try inside(home, bad)).is_err()
+        }
+    }
+}

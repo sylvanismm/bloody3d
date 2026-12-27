@@ -1,0 +1,201 @@
+/// 2D polygons: validity checks and triangulation with holes.
+namespace bloody3d
+
+@derive(Copy)
+pub struct P2 { pub x: f64, pub y: f64 }
+
+pub fn p2(x: f64, y: f64) -> P2 { P2 { x, y } }
+
+/// Twice the signed area of `a b c`; positive when counter-clockwise.
+pub fn orient(a: P2, b: P2, c: P2) -> f64 { (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x) }
+
+priv fn dist(a: P2, b: P2) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+/// How far `p` is to the left of the line `a -> b`.
+priv fn left_of(a: P2, b: P2, p: P2) -> f64 {
+    let l = dist(a, b)
+    if l == 0.0 { 0.0 } else { orient(a, b, p) / l }
+}
+
+/// Whether `p` lies on the segment `a b`, away from both ends.
+priv fn on_segment(a: P2, b: P2, p: P2, tol: f64) -> bool {
+    let l = dist(a, b)
+    if l == 0.0 || std.f64.abs(left_of(a, b, p)) > tol { return false }
+    let t = ((p.x - a.x) * (b.x - a.x) + (p.y - a.y) * (b.y - a.y)) / l
+    t > tol && t < l - tol
+}
+
+priv fn crosses(a: P2, b: P2, c: P2, d: P2) -> bool {
+    let s1 = orient(a, b, c) > 0.0
+    let s2 = orient(a, b, d) > 0.0
+    let s3 = orient(c, d, a) > 0.0
+    let s4 = orient(c, d, b) > 0.0
+    s1 != s2 && s3 != s4
+}
+
+pub fn loop_area(pts: [P2], ring: [u32]) -> f64 {
+    let s = 0.0
+    for i in 0..ring.len() {
+        let a = pts[ring[i].to_u64()]
+        let b = pts[ring[(i + 1) % ring.len()].to_u64()]
+        s += a.x * b.y - a.y * b.x
+    }
+    s * 0.5
+}
+
+pub fn in_loop(pts: [P2], ring: [u32], p: P2) -> bool {
+    let inside = false
+    for i in 0..ring.len() {
+        let a = pts[ring[i].to_u64()]
+        let b = pts[ring[(i + 1) % ring.len()].to_u64()]
+        if (a.y > p.y) != (b.y > p.y) && p.x < a.x + (p.y - a.y) / (b.y - a.y) * (b.x - a.x) { inside = !inside }
+    }
+    inside
+}
+
+/// Refuses outlines that repeat a point or cross themselves or each other.
+pub fn check_outlines(pts: [P2], loops: Vec<Vec<u32>>) fails { Error } {
+    let edges: Vec<(u32, u32)> = []
+    for ring in loops {
+        if ring.len() < 3 { fail Error { msg: "an outline needs at least 3 points" } }
+        for i in 0..ring.len() { edges.push((ring[i], ring[(i + 1) % ring.len()])) }
+    }
+    for i in 0..edges.len() {
+        let (ia, ib) = edges[i]
+        let a = pts[ia.to_u64()]
+        let b = pts[ib.to_u64()]
+        let tol = dist(a, b) * 1e-9
+        if dist(a, b) == 0.0 { fail Error { msg: "outline repeats the point (${a.x}, ${a.y})" } }
+        for j in 0..edges.len() {
+            let (ic, id) = edges[j]
+            if j == i { continue }
+            let c = pts[ic.to_u64()]
+            let near = ic == ib || id == ia
+            if ic != ia && ic != ib && (on_segment(a, b, c, tol) || dist(a, c) <= tol || dist(b, c) <= tol) {
+                fail Error { msg: "outline touches itself at (${c.x}, ${c.y})" }
+            }
+            if !near && j > i && crosses(a, b, c, pts[id.to_u64()]) {
+                fail Error { msg: "outline crosses itself near (${c.x}, ${c.y})" }
+            }
+        }
+    }
+}
+
+/// Joins a hole to the outer ring with a two-way cut to a point it can see.
+priv fn bridge(pts: [P2], mut ring: Vec<u32>, holes: Vec<Vec<u32>>, from: u64, tol: f64) -> bool {
+    let hole = holes[from]
+    let m = hole[0]
+    let pm = pts[m.to_u64()]
+    let order: Vec<(f64, u64)> = [(dist(pm, pts[ring[i].to_u64()]), i) for i in 0..ring.len()]
+    order.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+    for cand in order {
+        let i = cand.1
+        let v = ring[i]
+        let pv = pts[v.to_u64()]
+        if v == m { continue }
+        let before = pts[ring[(i + ring.len() - 1) % ring.len()].to_u64()]
+        let after = pts[ring[(i + 1) % ring.len()].to_u64()]
+        // The cut must leave through the inside of this corner (corners can repeat after earlier cuts).
+        let l1 = orient(before, pv, pm) > 0.0
+        let l2 = orient(pv, after, pm) > 0.0
+        if !(if orient(before, pv, after) > 0.0 { l1 && l2 } else { l1 || l2 }) { continue }
+        if blocked(pts, ring, m, v, tol) { continue }
+        let bad = false
+        for h in from..holes.len() {
+            if blocked(pts, holes[h], m, v, tol) { bad = true }
+        }
+        if bad { continue }
+        let joined: Vec<u32> = Vec.with_capacity(ring.len() + hole.len() + 2)
+        for k in 0..=i { joined.push(ring[k]) }
+        for k in 0..=hole.len() { joined.push(hole[k % hole.len()]) }
+        for k in i..ring.len() { joined.push(ring[k]) }
+        ring = joined
+        return true
+    }
+    false
+}
+
+priv fn blocked(pts: [P2], ring: [u32], m: u32, v: u32, tol: f64) -> bool {
+    let a = pts[m.to_u64()]
+    let b = pts[v.to_u64()]
+    for i in 0..ring.len() {
+        let c = ring[i]
+        let d = ring[(i + 1) % ring.len()]
+        if c != m && c != v && on_segment(a, b, pts[c.to_u64()], tol) { return true }
+        if c == m || c == v || d == m || d == v { continue }
+        if crosses(a, b, pts[c.to_u64()], pts[d.to_u64()]) { return true }
+    }
+    false
+}
+
+/// Ear clipping. `tol` keeps slivers out; 0 accepts any positive area.
+priv fn clip_ears(pts: [P2], move ring: Vec<u32>, tol: f64, mut out: Vec<(u32, u32, u32)>) -> bool {
+    let i: u64 = 0
+    let misses: u64 = 0
+    while ring.len() > 3 {
+        let n = ring.len()
+        if misses > n { return false }
+        i = i % n
+        let ia = ring[(i + n - 1) % n]
+        let ib = ring[i]
+        let ic = ring[(i + 1) % n]
+        let a = pts[ia.to_u64()]
+        let b = pts[ib.to_u64()]
+        let c = pts[ic.to_u64()]
+        let ok = ia != ic && left_of(a, c, b) < 0.0 - tol
+        if ok {
+            let x0 = std.f64.min(a.x, std.f64.min(b.x, c.x)) - tol
+            let x1 = std.f64.max(a.x, std.f64.max(b.x, c.x)) + tol
+            let y0 = std.f64.min(a.y, std.f64.min(b.y, c.y)) - tol
+            let y1 = std.f64.max(a.y, std.f64.max(b.y, c.y)) + tol
+            for q in ring {
+                let p = pts[q.to_u64()]
+                if p.x < x0 || p.x > x1 || p.y < y0 || p.y > y1 || q == ia || q == ib || q == ic { continue }
+                if left_of(a, b, p) >= 0.0 - tol && left_of(b, c, p) >= 0.0 - tol && left_of(c, a, p) >= 0.0 - tol {
+                    ok = false
+                    break
+                }
+            }
+        }
+        if ok {
+            out.push((ia, ib, ic))
+            ring = [ring[k] for k in 0..n if k != i]
+            misses = 0
+        } else {
+            misses += 1
+        }
+        i += 1
+    }
+    out.push((ring[0], ring[1], ring[2]))
+    orient(pts[ring[0].to_u64()], pts[ring[1].to_u64()], pts[ring[2].to_u64()]) > 0.0
+}
+
+/// Triangulates one counter-clockwise outline with clockwise holes.
+pub fn triangulate(pts: [P2], outer: Vec<u32>, inner: Vec<Vec<u32>>, tol: f64) -> Vec<(u32, u32, u32)> fails { Error } {
+    let ring = outer.clone()
+    // Start each hole at its rightmost corner and join the rightmost hole first: from there the
+    // outline is always visible, because every hole still waiting lies to the left.
+    let holes: Vec<Vec<u32>> = []
+    for h in inner {
+        let best: u64 = 0
+        for i in 1..h.len() {
+            if pts[h[i].to_u64()].x > pts[h[best].to_u64()].x { best = i }
+        }
+        holes.push([h[(best + k) % h.len()] for k in 0..h.len()])
+    }
+    holes.sort_by { a, b =>
+        let xa = pts[a[0].to_u64()].x
+        let xb = pts[b[0].to_u64()].x
+        if xa > xb { Ordering.Less } else if xa < xb { Ordering.Greater } else { a[0].cmp(b[0]) }
+    }
+    for h in 0..holes.len() {
+        if !bridge(pts, mut ring, holes, h, tol) && !bridge(pts, mut ring, holes, h, 0.0) {
+            fail Error { msg: "could not connect a hole to its outline" }
+        }
+    }
+    for t in [tol, 0.0] {
+        let out: Vec<(u32, u32, u32)> = []
+        if clip_ears(pts, ring.clone(), t, mut out) { return out }
+    }
+    fail Error { msg: "could not triangulate a face" }
+}

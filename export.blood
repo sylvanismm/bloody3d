@@ -1,0 +1,197 @@
+/// GLB and STL writers.
+namespace bloody3d
+
+/// One named solid of a scene.
+pub struct Part { pub name: str, pub mesh: Mesh }
+
+/// Corners on curved surfaces blend with neighbors that turn less than about 40 degrees.
+pub const CREASE_COS: f64 = 0.766
+
+/// Three normals per triangle: smooth across gentle bends, sharp at edges.
+pub fn Mesh.corner_normals(m: Mesh) -> Vec<V3> {
+    let start: Vec<u64> = Vec.filled(m.verts.len() + 1, 0)
+    for t in m.tris {
+        for v in [t.a, t.b, t.c] { start[v.to_u64() + 1] = start[v.to_u64() + 1] + 1 }
+    }
+    for i in 1..start.len() { start[i] = start[i] + start[i - 1] }
+    let fill = start.clone()
+    let uses: Vec<(u32, f64)> = Vec.filled(m.tris.len() * 3, (0u32, 0.0))
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let (a, b, c) = m.corners(t)
+        for k in [(t.a, corner_angle(a, b, c)), (t.b, corner_angle(b, c, a)), (t.c, corner_angle(c, a, b))] {
+            let v = k.0.to_u64()
+            uses[fill[v]] = (t.face, k.1)
+            fill[v] = fill[v] + 1
+        }
+    }
+    // Large flat faces keep their own direction, so a narrow rounded edge does not bend them.
+    let area: Vec<f64> = Vec.filled(m.faces.len(), 0.0)
+    for t in m.tris {
+        let (a, b, c) = m.corners(t)
+        area[t.face.to_u64()] = area[t.face.to_u64()] + b.sub(a).cross(c.sub(a)).len()
+    }
+    let out: Vec<V3> = Vec.with_capacity(m.tris.len() * 3)
+    for t in m.tris {
+        let own = m.faces[t.face.to_u64()].n
+        for v in [t.a, t.b, t.c] {
+            let sum = v3(0.0, 0.0, 0.0)
+            for k in start[v.to_u64()]..start[v.to_u64() + 1] {
+                let n = m.faces[uses[k].0.to_u64()].n
+                if n.dot(own) > CREASE_COS { sum = sum.add(n.mul(uses[k].1 * area[uses[k].0.to_u64()])) }
+            }
+            out.push(if sum.len() > 0.0 { sum.unit() } else { own })
+        }
+    }
+    out
+}
+
+priv fn corner_angle(a: V3, b: V3, c: V3) -> f64 {
+    std.f64.acos(std.f64.clamp(b.sub(a).unit().dot(c.sub(a).unit()), -1.0, 1.0))
+}
+
+priv fn push_f32(mut out: std.bytes.Bytes, x: f64) { out.push_u32_le(std.f32.to_bits(x.to_f32())) }
+
+priv fn push_v3(mut out: std.bytes.Bytes, p: V3) {
+    push_f32(mut out, p.x)
+    push_f32(mut out, p.y)
+    push_f32(mut out, p.z)
+}
+
+/// Binary STL; all parts go into one file, which has no names or materials.
+pub fn write_stl(parts: Vec<Part>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let title = "bloody3d binary STL"
+    out.push_str(title)
+    for _ in title.len()..80 { out.push_byte(0) }
+    let n: u64 = 0
+    for p in parts { n += p.mesh.tris.len() }
+    out.push_u32_le(n.to_u32())
+    for p in parts {
+        for t in p.mesh.tris {
+            let (a, b, c) = p.mesh.corners(t)
+            push_v3(mut out, p.mesh.faces[t.face.to_u64()].n)
+            push_v3(mut out, a)
+            push_v3(mut out, b)
+            push_v3(mut out, c)
+            out.push_u16_le(0)
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// glTF is Y-up; scripts are Z-up.
+priv fn y_up(p: V3) -> V3 { v3(p.x, p.z, 0.0 - p.y) }
+
+/// Collects comma-separated JSON items.
+priv fn push_item(mut list: str, item: str) {
+    if !list.is_empty() { list.push(",") }
+    list.push(item)
+}
+
+/// Binary glTF 2.0: one node per part, one primitive per material.
+pub fn write_glb(parts: Vec<Part>) -> Vec<u8> {
+    let bin = std.bytes.Bytes.new()
+    let views = ""
+    let accessors = ""
+    let materials = ""
+    let used: Map<str, bool> = Map.new()
+    let meshes = ""
+    let nodes = ""
+    let roots = ""
+    let n_acc: u64 = 0
+    let n_mat: u64 = 0
+    for pi in 0..parts.len() {
+        let m = parts[pi].mesh.clone()
+        let normals = m.corner_normals()
+        let prims = ""
+        for mi in 0..m.mats.len() {
+            let mat = m.mats[mi]
+            let points: Vec<V3> = []
+            let point_n: Vec<V3> = []
+            let index: Vec<u32> = []
+            // Vertices already written for each mesh vertex, one per distinct normal.
+            let seen: Map<u32, Vec<u32>> = Map.new()
+            for ti in 0..m.tris.len() {
+                let t = m.tris[ti]
+                if m.faces[t.face.to_u64()].mat.to_u64() != mi { continue }
+                let ids = [t.a, t.b, t.c]
+                for k in 0..3 {
+                    let v = ids[k]
+                    let n = normals[ti * 3 + k]
+                    let found: Option<u32> = .None
+                    if seen.get_view(v) is .Some(list) {
+                        for at in list.view_of() {
+                            if point_n[at.to_u64()].dot(n) > 0.999999 { found = .Some(at) }
+                        }
+                    }
+                    if found is .Some(at) {
+                        index.push(at)
+                    } else {
+                        let at = points.len().to_u32()
+                        points.push(m.verts[v.to_u64()])
+                        point_n.push(n)
+                        index.push(at)
+                        seen.push_entry(v, at)
+                    }
+                }
+            }
+            if index.is_empty() { continue }
+            let from = bin.len()
+            let inf = std.f64.INFINITY
+            let lo = v3(inf, inf, inf)
+            let hi = v3(0.0 - inf, 0.0 - inf, 0.0 - inf)
+            for p in points {
+                let q = y_up(p)
+                let r = v3(q.x.to_f32().to_f64(), q.y.to_f32().to_f64(), q.z.to_f32().to_f64())
+                lo = lo.min(r)
+                hi = hi.max(r)
+                push_v3(mut bin, q)
+            }
+            for n in point_n { push_v3(mut bin, y_up(n)) }
+            for i in index { bin.push_u32_le(i) }
+            let bytes = points.len() * 12
+            push_item(mut views, "{\"buffer\":0,\"byteOffset\":$from,\"byteLength\":$bytes,\"target\":34962}")
+            push_item(mut views, "{\"buffer\":0,\"byteOffset\":${from + bytes},\"byteLength\":$bytes,\"target\":34962}")
+            push_item(mut views, "{\"buffer\":0,\"byteOffset\":${from + bytes * 2},\"byteLength\":${index.len() * 4},\"target\":34963}")
+            push_item(mut accessors, "{\"bufferView\":$n_acc,\"componentType\":5126,\"count\":${points.len()},\"type\":\"VEC3\",\"min\":[${lo.x},${lo.y},${lo.z}],\"max\":[${hi.x},${hi.y},${hi.z}]}")
+            push_item(mut accessors, "{\"bufferView\":${n_acc + 1},\"componentType\":5126,\"count\":${points.len()},\"type\":\"VEC3\"}")
+            push_item(mut accessors, "{\"bufferView\":${n_acc + 2},\"componentType\":5125,\"count\":${index.len()},\"type\":\"SCALAR\"}")
+            let label = std.json.encode(if mat.name.is_empty() { "default" } else { mat.name.clone() })
+            let extra = ""
+            for x in [("clearcoat", "clearcoatFactor", mat.coat), ("transmission", "transmissionFactor", mat.glass)] {
+                if x.2 <= 0.0 { continue }
+                push_item(mut extra, "\"KHR_materials_${x.0}\":{\"${x.1}\":${x.2}}")
+                used.insert("\"KHR_materials_${x.0}\"", true)
+            }
+            if mat.glow > 0.0 {
+                push_item(mut extra, "\"KHR_materials_emissive_strength\":{\"emissiveStrength\":${mat.glow}}")
+                used.insert("\"KHR_materials_emissive_strength\"", true)
+            }
+            let more = if extra.is_empty() { "" } else { ",\"extensions\":{$extra}" }
+            if mat.glow > 0.0 { more = "$more,\"emissiveFactor\":[${mat.r},${mat.g},${mat.b}]" }
+            push_item(mut materials, "{\"name\":$label,\"pbrMetallicRoughness\":{\"baseColorFactor\":[${mat.r},${mat.g},${mat.b},1],\"metallicFactor\":${mat.metallic},\"roughnessFactor\":${mat.roughness}}$more}")
+            push_item(mut prims, "{\"attributes\":{\"POSITION\":$n_acc,\"NORMAL\":${n_acc + 1}},\"indices\":${n_acc + 2},\"material\":$n_mat}")
+            n_acc += 3
+            n_mat += 1
+        }
+        let name = std.json.encode(parts[pi].name)
+        push_item(mut meshes, "{\"name\":$name,\"primitives\":[$prims]}")
+        push_item(mut nodes, "{\"name\":$name,\"mesh\":$pi}")
+        push_item(mut roots, "$pi")
+    }
+    let coated = if used.len() == 0 { "" } else { ",\"extensionsUsed\":[${std.text.join([k.clone() for k in used.keys_view()], ",")}]" }
+    let json = "{\"asset\":{\"version\":\"2.0\",\"generator\":\"bloody3d\"}$coated,\"scene\":0,\"scenes\":[{\"nodes\":[$roots]}],\"nodes\":[$nodes],\"meshes\":[$meshes],\"materials\":[$materials],\"accessors\":[$accessors],\"bufferViews\":[$views],\"buffers\":[{\"byteLength\":${bin.len()}}]}"
+    while json.len() % 4 != 0 { json.push(" ") }
+    let out = std.bytes.Bytes.new()
+    out.push_str("glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((28 + json.len() + bin.len()).to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_str("JSON")
+    out.push_str(json)
+    out.push_u32_le(bin.len().to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(bin.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}

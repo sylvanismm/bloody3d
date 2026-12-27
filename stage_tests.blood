@@ -1,0 +1,49 @@
+namespace bloody3d
+
+test "the studio light is blocked under a table and beside a wall, and open on top" {
+    provide { std.tasks.PoolTasks } {
+        let scene = Scene.new()
+        scene.eval("top = box(4, 4, 0.2, at=(0, 0, 2))\nleg = box(0.2, 0.2, 2, at=(0, 0, 1))")?
+        let parts = Model.of(scene.parts())
+        let l = Stage.of(parts, [])
+        let up = v3(0.0, 0.0, 1.0)
+        let above = l.open_sky(v3(1.0, 1.0, 2.1).sub(parts.origin), up, 1)
+        let below = l.open_sky(v3(1.0, 1.0, 0.0).sub(parts.origin), up, 1)
+        assert above > 0.99 && below < 0.45
+        // A part that is hidden blocks nothing.
+        let hidden: Vec<bool> = [true, false]
+        assert Stage.of(parts, hidden).open_sky(v3(1.0, 1.0, 0.0).sub(parts.origin), up, 1) > below + 0.4
+        // Far away the floor is fully lit.
+        assert l.open_sky(v3(90.0, 0.0, 0.0).sub(parts.origin), up, 1) == 1.0
+
+        // The whole model fits: no part of it reaches the edge of the picture.
+        for turn in VIEWS {
+            let sight = l.fit(orbit_axes(turn.1, turn.2), parts, 150.0, 90.0)
+            let full: Vec<u8> = Vec.filled(200 * 120 * 4, 255u8)
+            draw_stage(l, parts, [], sight, 0.0, 2, 200, 120, mut full)
+            let bare: Vec<u8> = Vec.filled(200 * 120 * 4, 255u8)
+            let none: Vec<bool> = [true, true]
+            draw_stage(l, parts, none, sight, 0.0, 2, 200, 120, mut bare)
+            let seen: u64 = 0
+            for i in 0..200u64 * 120 {
+                if full[i * 4] == bare[i * 4] { continue }
+                seen += 1
+                assert i % 200 >= 23 && i % 200 < 177 && i / 200 >= 13 && i / 200 < 107
+            }
+            assert seen > 200
+        }
+    }
+}
+
+test "glass shows what is behind it in the window" {
+    provide { std.tasks.PoolTasks } {
+        let scene = Scene.new()
+        scene.eval("ball = sphere(0.6) | mat(\"red\", color=(1, 0, 0))\npane = box(3, 0.1, 3, at=(0, -1, 0)) | mat(\"glass\", color=(1, 1, 1), glass=0.9)")?
+        let parts = Model.of(scene.parts())
+        let l = Stage.of(parts, [])
+        let px: Vec<u8> = Vec.filled(100 * 100 * 4, 255u8)
+        draw_stage(l, parts, [], l.fit(orbit_axes(0.0, 0.0), parts, 90.0, 90.0), 0.0, 2, 100, 100, mut px)
+        let o: u64 = (50 * 100 + 50) * 4
+        assert px[o].to_u64() > px[o + 1].to_u64() + 40
+    }
+}

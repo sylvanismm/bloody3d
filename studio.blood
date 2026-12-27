@@ -1,0 +1,1028 @@
+/// The final-quality renderer: a path tracer with a small built-in photo studio.
+/// Light bounces between parts, softboxes give soft shadows and reflections, and sharp edges
+/// are shaded as if they had a small radius, which is what makes real parts catch the light.
+namespace bloody3d
+
+// ---- Random numbers ----
+
+/// The first few numbers of each sample are spread evenly across samples, which cuts noise.
+pub struct Rng { priv state: u64, priv sample: u64, priv used: u64, priv shift: [f64; 10] }
+
+/// Powers of 1/g for the 10-dimensional golden ratio, so each dimension fills in evenly.
+const STEPS: [f64; 10] = [
+    0.9360691110777584, 0.8762253807139048, 0.8202075132286353, 0.7677709178072274, 0.7186866405431661,
+    0.672740364756702, 0.6297314752239329, 0.5894721822305523, 0.5517867016256196, 0.516510487295222,
+]
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9
+    z = (z ^ (z >> 27)) * 0x94d049bb133111eb
+    z ^ (z >> 31)
+}
+
+@overflow(wrap)
+priv fn Rng.raw(mut r: Rng) -> f64 {
+    r.state = r.state + 0x9e3779b97f4a7c15
+    (mix(r.state) >> 11).to_f64() * 1.1102230246251565e-16
+}
+
+@overflow(wrap)
+pub fn Rng.new(x: u64, y: u64) -> Rng {
+    let r = Rng { state: mix(x * 73856093 + y * 19349663), sample: 0, used: 0, shift: [0.0; 10] }
+    for i in 0..10 { r.shift[i] = r.raw() }
+    r
+}
+
+pub fn Rng.next(mut r: Rng) -> f64 {
+    if r.used >= 10 { return r.raw() }
+    let v = r.shift[r.used] + r.sample.to_f64() * STEPS[r.used]
+    r.used += 1
+    v - std.f64.floor(v)
+}
+
+pub fn Rng.start(mut r: Rng, sample: u64) {
+    r.sample = sample
+    r.used = 0
+}
+
+// ---- Scene ----
+
+@derive(Copy)
+pub struct Surface {
+    pub base: V3
+    pub metallic: f64
+    pub alpha: f64
+    pub coat: f64
+    pub glass: f64 = 0.0
+    pub glow: f64 = 0.0
+    /// Tilts the layer under the clear coat; the coat itself stays smooth.
+    pub bump: V3 = V3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// One more than the place in `PATTERNS`, or 0.
+    pub pattern: u64 = 0
+    pub grid: f64 = 1.0
+}
+
+/// Three packed normals and a material, for one triangle.
+@derive(Copy)
+priv struct Shading { na: u32, nb: u32, nc: u32, mat: u32 }
+
+/// A sharp edge from `a` to `b`, the packed normals of the surface on its other side, and the radius it is shown with.
+@derive(Copy)
+priv struct Rim { a: F3, b: F3, na: u32, nb: u32, soft: f32 }
+
+/// A triangle that gives off light; `share` is the running total up to it, from 0 to 1.
+@derive(Copy)
+priv struct Bulb { tri: Patch, light: V3, share: f64 }
+
+/// A one-sided rectangular light: corner, two sides, and the direction it shines.
+@derive(Copy)
+priv struct Light { o: V3, u: V3, v: V3, n: V3, area: f64, power: V3 }
+
+/// The scene, moved so that its middle is the origin: that keeps 32-bit positions exact enough.
+priv struct Studio {
+    bvh: Bvh
+    shading: Vec<Shading>
+    mats: Vec<Surface>
+    rims: Vec<Rim>
+    /// The rims close to triangle `i` are `near[near_start[i]..near_start[i + 1]]`.
+    near: Vec<u32>
+    near_start: Vec<u32>
+    lights: Vec<Light>
+    bulbs: Vec<Bulb>
+    /// Brightness times area of all bulbs.
+    bulb_power: f64
+    has_glass: bool
+    ground: f64
+    radius: f64
+}
+
+priv fn rgb(x: f64) -> V3 { v3(x, x, x) }
+priv fn V3.times(a: V3, b: V3) -> V3 { v3(a.x * b.x, a.y * b.y, a.z * b.z) }
+priv fn V3.lum(a: V3) -> f64 { a.x * 0.2126 + a.y * 0.7152 + a.z * 0.0722 }
+priv fn V3.lerp(a: V3, b: V3, t: f64) -> V3 { a.mul(1.0 - t).add(b.mul(t)) }
+
+const GROUND: Surface = Surface { base: V3 { x: 0.2, y: 0.205, z: 0.215 }, metallic: 0.0, alpha: 0.12, coat: 0.0 }
+
+/// For each half-edge `i * 3 + k` of a closed mesh, the half-edge that runs back along it.
+priv fn partners(m: Mesh) -> Vec<u32> {
+    let start: Vec<u32> = Vec.filled(m.verts.len() + 1, 0)
+    for t in m.tris {
+        for v in [t.a, t.b, t.c] { start[v.to_u64()] = start[v.to_u64()] + 1 }
+    }
+    let sum: u32 = 0
+    for n in mut start {
+        sum += n
+        n = sum
+    }
+    // `leaving` lists the half-edges by the corner they start from.
+    let leaving: Vec<u32> = Vec.filled(m.tris.len() * 3, 0)
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let ids = [t.a, t.b, t.c]
+        for k in 0..3 {
+            let v = ids[k].to_u64()
+            start[v] = start[v] - 1
+            leaving[start[v].to_u64()] = (i * 3 + k).to_u32()
+        }
+    }
+    let out: Vec<u32> = Vec.with_capacity(m.tris.len() * 3)
+    for t in m.tris {
+        let ids = [t.a, t.b, t.c]
+        for k in 0..3 {
+            let to = ids[(k + 1) % 3].to_u64()
+            let found = MISS
+            for e in start[to].to_u64()..start[to + 1].to_u64() {
+                let h = leaving[e].to_u64()
+                let o = m.tris[h / 3]
+                if [o.b, o.c, o.a][h % 3] == ids[k] { found = leaving[e] }
+            }
+            out.push(found)
+        }
+    }
+    out
+}
+
+/// Shortest distance between the lines from `a` to `b` and from `c` to `d`.
+priv fn line_gap(a: V3, b: V3, c: V3, d: V3) -> f64 {
+    let u = b.sub(a)
+    let v = d.sub(c)
+    let w = a.sub(c)
+    let uu = std.f64.max(u.dot(u), 1e-300)
+    let vv = std.f64.max(v.dot(v), 1e-300)
+    let uv = u.dot(v)
+    let det = uu * vv - uv * uv
+    let x = if det > 1e-12 * uu * vv { std.f64.clamp((uv * v.dot(w) - vv * u.dot(w)) / det, 0.0, 1.0) } else { 0.0 }
+    let y = std.f64.clamp((uv * x + v.dot(w)) / vv, 0.0, 1.0)
+    x = std.f64.clamp((uv * y - u.dot(w)) / uu, 0.0, 1.0)
+    w.add(u.mul(x)).sub(v.mul(y)).len()
+}
+
+priv fn sharp(m: Mesh, back: Vec<u32>, h: u64) -> bool {
+    let o = back[h]
+    if o == MISS { return true }
+    let f = m.tris[h / 3].face
+    let g = m.tris[(o / 3).to_u64()].face
+    f != g && m.faces[f.to_u64()].n.dot(m.faces[g.to_u64()].n) <= CREASE_COS
+}
+
+/// Finds the sharp edges of one part, and for each the triangles on its side that come within `soft` of it.
+/// Going past the triangle at the edge itself keeps the softening even across small facets.
+priv fn find_rims(m: Mesh, shading: Vec<Shading>, first: u64, center: V3, soft: f64, mut rims: Vec<Rim>, mut pairs: Vec<(u32, u32)>) {
+    let back = partners(m)
+    let seen: Vec<u32> = Vec.filled(m.tris.len(), 0)
+    let todo: Vec<u32> = []
+    for h in 0..back.len() {
+        if back[h] == MISS || !sharp(m, back, h) { continue }
+        let t = m.tris[h / 3]
+        let ids = [t.a, t.b, t.c]
+        let a = m.verts[ids[h % 3].to_u64()]
+        let b = m.verts[ids[(h + 1) % 3].to_u64()]
+        // The neighbor runs along this edge backwards.
+        let o = back[h].to_u64()
+        let side = shading[first + o / 3]
+        let ns = [side.na, side.nb, side.nc]
+        let id = rims.len().to_u32()
+        rims.push(Rim { a: F3.of(a.sub(center)), b: F3.of(b.sub(center)), na: ns[(o + 1) % 3], nb: ns[o % 3], soft: soft.to_f32() })
+        todo.push((h / 3).to_u32())
+        seen[h / 3] = id + 1
+        while todo.len() > 0 {
+            let i = todo[todo.len() - 1].to_u64()
+            todo.truncate(todo.len() - 1)
+            pairs.push(((first + i).to_u32(), id))
+            for k in 0..3 {
+                let e = i * 3 + k
+                if sharp(m, back, e) { continue }
+                let j = back[e].to_u64() / 3
+                if seen[j] == id + 1 { continue }
+                seen[j] = id + 1
+                let (p, q, r) = m.corners(m.tris[j])
+                if std.f64.min(line_gap(a, b, p, q), std.f64.min(line_gap(a, b, q, r), line_gap(a, b, r, p))) < soft { todo.push(j.to_u32()) }
+            }
+        }
+    }
+}
+
+priv fn Studio.new(parts: Vec<Part>, right: V3, back: V3) -> Studio {
+    let all = Bounds.of([])
+    let count: u64 = 0
+    for p in parts {
+        all = all.join(Bounds.of(p.mesh.verts))
+        count += p.mesh.tris.len()
+    }
+    let radius = all.hi.sub(all.lo).len() * 0.5
+    let center = all.lo.add(all.hi).mul(0.5)
+    let tris: Vec<Patch> = Vec.with_capacity(count)
+    let shading: Vec<Shading> = Vec.with_capacity(count)
+    let mats: Vec<Surface> = []
+    let rims: Vec<Rim> = []
+    let pairs: Vec<(u32, u32)> = []
+    let bulbs: Vec<Bulb> = []
+    let bulb_power: f64 = 0.0
+    let has_glass = false
+    for p in parts {
+        let mat_base = mats.len()
+        for x in p.mesh.mats {
+            let pattern: u64 = 0
+            for i in 0..PATTERNS.len() {
+                if PATTERNS[i] == x.pattern { pattern = i + 1 }
+            }
+            if x.glass > 0.0 { has_glass = true }
+            mats.push(Surface {
+                base: v3(x.r, x.g, x.b)
+                metallic: x.metallic
+                alpha: std.f64.max(x.roughness * x.roughness, 0.002)
+                coat: x.coat
+                glass: x.glass
+                glow: x.glow
+                pattern
+                grid: x.pattern_size
+            })
+        }
+        let first = tris.len()
+        let normals = p.mesh.corner_normals()
+        for i in 0..p.mesh.tris.len() {
+            let t = p.mesh.tris[i]
+            let (a, b, c) = p.mesh.corners(t)
+            let mat = mat_base + p.mesh.faces[t.face.to_u64()].mat.to_u64()
+            let tri = Patch { a: F3.of(a.sub(center)), b: F3.of(b.sub(center)), c: F3.of(c.sub(center)), id: tris.len().to_u32() }
+            tris.push(tri)
+            shading.push(Shading { na: pack_normal(normals[i * 3]), nb: pack_normal(normals[i * 3 + 1]), nc: pack_normal(normals[i * 3 + 2]), mat: mat.to_u32() })
+            if mats[mat].glow > 0.0 {
+                let light = mats[mat].base.mul(mats[mat].glow)
+                bulb_power += light.lum() * b.sub(a).cross(c.sub(a)).len() * 0.5
+                bulbs.push(Bulb { tri, light, share: bulb_power })
+            }
+        }
+        let size = Bounds.of(p.mesh.verts)
+        let d = size.hi.sub(size.lo)
+        let soft = std.f64.min(radius * 0.005, 0.08 * std.f64.min(d.x, std.f64.min(d.y, d.z)))
+        find_rims(p.mesh, shading, first, center, soft, mut rims, mut pairs)
+    }
+    if bulb_power > 0.0 {
+        for b in mut bulbs { b.share = b.share / bulb_power }
+    } else { bulbs.truncate(0) }
+    // Sorts the pairs by triangle.
+    let near_start: Vec<u32> = Vec.filled(count + 1, 0)
+    for x in pairs { near_start[x.0.to_u64()] = near_start[x.0.to_u64()] + 1 }
+    let sum: u32 = 0
+    for n in mut near_start {
+        sum += n
+        n = sum
+    }
+    let near: Vec<u32> = Vec.filled(pairs.len(), 0)
+    for x in pairs {
+        let i = x.0.to_u64()
+        near_start[i] = near_start[i] - 1
+        near[near_start[i].to_u64()] = x.1
+    }
+    // Softboxes stand around the subject in the camera's frame, so every view is lit alike.
+    let up = v3(0.0, 0.0, 1.0)
+    let toward = v3(back.x, back.y, 0.0)
+    toward = if toward.len() > 0.01 { toward.unit() } else { up.cross(right).mul(-1.0) }
+    // Offset to the right, toward the camera and up; then width, height and color.
+    let lights: Vec<Light> = []
+    let setup: Vec<(V3, f64, f64, V3)> = [
+        (v3(-0.5, 0.5, 2.6), 3.0, 1.7, v3(6.2, 6.1, 6.0))
+        (v3(-3.0, 1.1, 1.3), 1.0, 2.2, v3(5.6, 5.8, 6.2))
+        (v3(2.9, 0.4, 1.2), 0.6, 2.2, v3(6.0, 5.6, 5.1))
+        (v3(0.8, -2.9, 1.7), 3.0, 0.7, v3(8.0, 8.0, 8.2))
+    ]
+    for l in setup {
+        let offset = right.mul(l.0.x).add(toward.mul(l.0.y)).add(up.mul(l.0.z)).mul(radius)
+        lights.push(softbox(offset, l.1 * radius, l.2 * radius, l.3))
+    }
+    Studio { bvh: Bvh.build(move tris), shading, mats, rims, near, near_start, lights, bulbs, bulb_power, has_glass, ground: all.lo.z - center.z, radius }
+}
+
+/// A light at `offset` from the middle, facing it.
+priv fn softbox(offset: V3, w: f64, h: f64, power: V3) -> Light {
+    let n = offset.mul(-1.0).unit()
+    let u = v3(0.0, 0.0, 1.0).cross(n)
+    u = if u.len() > 1e-6 { u.unit() } else { v3(1.0, 0.0, 0.0) }
+    let v = n.cross(u)
+    Light { o: offset.sub(u.mul(w * 0.5)).sub(v.mul(h * 0.5)), u: u.mul(w), v: v.mul(h), n, area: w * h, power }
+}
+
+// ---- Materials: diffuse, GGX reflection, and an optional clear coat ----
+
+priv fn fresnel(c: f64) -> f64 {
+    let k = std.f64.max(0.0, 1.0 - c)
+    let k2 = k * k
+    k2 * k2 * k
+}
+
+/// GGX: reflected light divided by Fresnel, and the chance of sampling it.
+priv fn ggx(alpha: f64, nl: f64, nv: f64, nh: f64) -> (f64, f64) {
+    let a2 = alpha * alpha
+    let q = nh * nh * (a2 - 1.0) + 1.0
+    let d = a2 / (std.f64.PI * q * q)
+    let sv = std.f64.sqrt(a2 + (1.0 - a2) * nv * nv)
+    let sl = std.f64.sqrt(a2 + (1.0 - a2) * nl * nl)
+    (d * 0.5 / (nl * sv + nv * sl), d * 0.5 / (nv + sv))
+}
+
+const COAT_ALPHA: f64 = 0.003
+
+/// Chances of sampling the coat, the reflection and the diffuse part.
+priv fn Surface.odds(s: Surface, nv: f64) -> (f64, f64) {
+    let fr = fresnel(nv)
+    let coat = s.coat * (0.12 + 0.88 * fr)
+    let f0 = rgb(0.04).lerp(s.base, s.metallic).lum()
+    let gloss = std.f64.max(0.1, f0 + (1.0 - f0) * fr)
+    let flat = s.base.lum() * (1.0 - s.metallic)
+    let sum = coat + gloss + flat
+    (coat / sum, gloss / sum)
+}
+
+/// Reflected light times the cosine, and the sampling chance, for one pair of directions.
+/// `n` is the smooth normal: the coat uses it as it is, the layer below adds its bump.
+pub fn Surface.eval(s: Surface, n: V3, v: V3, l: V3) -> (V3, f64) {
+    let under = n.add(s.bump).unit()
+    let h = v.add(l).unit()
+    let fr = fresnel(v.dot(h))
+    let (pc, ps) = s.odds(std.f64.max(under.dot(v), 1e-4))
+    let out = rgb(0.0)
+    let pdf = 0.0
+    let nl = under.dot(l)
+    if nl > 0.0 {
+        let f0 = rgb(0.04).lerp(s.base, s.metallic)
+        let f = f0.lerp(rgb(1.0), fr * std.f64.max(0.0, 1.0 - s.alpha))
+        let (gs, ds) = ggx(s.alpha, nl, std.f64.max(under.dot(v), 1e-4), under.dot(h))
+        out = f.mul(gs).add(s.base.times(rgb(1.0).sub(f)).mul((1.0 - s.metallic) / std.f64.PI)).mul(nl)
+        pdf = ps * ds + (1.0 - pc - ps) * nl / std.f64.PI
+    }
+    let cl = n.dot(l)
+    if s.coat > 0.0 && cl > 0.0 {
+        let fc = s.coat * (0.04 + 0.96 * fr)
+        let (gc, dc) = ggx(COAT_ALPHA, cl, std.f64.max(n.dot(v), 1e-4), n.dot(h))
+        out = out.mul(1.0 - fc).add(rgb(fc * gc * cl))
+        pdf += pc * dc
+    }
+    (out, pdf)
+}
+
+/// Two directions at right angles to `n`.
+priv fn frame(n: V3) -> (V3, V3) {
+    let t = if std.f64.abs(n.x) > 0.7 { v3(0.0, 1.0, 0.0) } else { v3(1.0, 0.0, 0.0) }
+    let u = t.cross(n).unit()
+    (u, n.cross(u))
+}
+
+pub fn Surface.sample(s: Surface, smooth: V3, v: V3, mut rng: Rng) -> V3 {
+    let under = smooth.add(s.bump).unit()
+    let pick = rng.next()
+    let r1 = rng.next()
+    let r2 = rng.next()
+    let (pc, ps) = s.odds(std.f64.max(under.dot(v), 1e-4))
+    if pick >= pc + ps {
+        let (tu, tv) = frame(under)
+        let phi = std.f64.TAU * r2
+        let r = std.f64.sqrt(r1)
+        return tu.mul(r * std.f64.cos(phi)).add(tv.mul(r * std.f64.sin(phi))).add(under.mul(std.f64.sqrt(std.f64.max(0.0, 1.0 - r1)))).unit()
+    }
+    let m = if pick < pc { facet(smooth, v, COAT_ALPHA, r1, r2) } else { facet(under, v, s.alpha, r1, r2) }
+    m.mul(2.0 * v.dot(m)).sub(v).unit()
+}
+
+/// Picks among the microfacets that the viewer can see.
+priv fn facet(n: V3, v: V3, a: f64, r1: f64, r2: f64) -> V3 {
+    let (tu, tv) = frame(n)
+    let phi = std.f64.TAU * r2
+    let vh = v3(a * v.dot(tu), a * v.dot(tv), std.f64.max(v.dot(n), 1e-4)).unit()
+    let side = vh.x * vh.x + vh.y * vh.y
+    let t1 = if side > 1e-14 { v3(0.0 - vh.y, vh.x, 0.0).mul(1.0 / std.f64.sqrt(side)) } else { v3(1.0, 0.0, 0.0) }
+    let t2 = vh.cross(t1)
+    let r = std.f64.sqrt(r1)
+    let p1 = r * std.f64.cos(phi)
+    let w = 0.5 * (1.0 + vh.z)
+    let p2 = (1.0 - w) * std.f64.sqrt(std.f64.max(0.0, 1.0 - p1 * p1)) + w * r * std.f64.sin(phi)
+    let nh = t1.mul(p1).add(t2.mul(p2)).add(vh.mul(std.f64.sqrt(std.f64.max(0.0, 1.0 - p1 * p1 - p2 * p2))))
+    let h = v3(a * nh.x, a * nh.y, std.f64.max(1e-6, nh.z)).unit()
+    tu.mul(h.x).add(tv.mul(h.y)).add(n.mul(h.z)).unit()
+}
+
+const GLASS_INDEX: f64 = 1.5
+
+/// Share of light that a smooth glass surface reflects, and the cosine of the bent ray.
+/// `c` is the cosine on the near side and `eta` the near index divided by the far one.
+pub fn glass_split(c: f64, eta: f64) -> (f64, f64) {
+    let s2 = eta * eta * (1.0 - c * c)
+    if s2 >= 1.0 { return (1.0, 0.0) }
+    let t = std.f64.sqrt(1.0 - s2)
+    let a = (eta * c - t) / (eta * c + t)
+    let b = (c - eta * t) / (c + eta * t)
+    ((a * a + b * b) * 0.5, t)
+}
+
+// ---- Patterns: fine detail drawn on the surface ----
+
+@overflow(wrap)
+priv fn hash(x: f64, y: f64, z: f64, salt: u64) -> f64 {
+    let k = (x.to_i64() + 1048576).to_u64() * 73856093 ^ (y.to_i64() + 1048576).to_u64() * 19349663 ^ (z.to_i64() + 1048576).to_u64() * 83492791
+    (mix(k ^ (salt << 56)) >> 11).to_f64() * 1.1102230246251565e-16
+}
+
+/// Smooth random values from -1 to 1 on a grid of size 1.
+priv fn noise(p: V3, salt: u64) -> f64 {
+    let x = std.f64.floor(p.x)
+    let y = std.f64.floor(p.y)
+    let z = std.f64.floor(p.z)
+    let fx = std.f64.smoothstep(0.0, 1.0, p.x - x)
+    let fy = std.f64.smoothstep(0.0, 1.0, p.y - y)
+    let fz = std.f64.smoothstep(0.0, 1.0, p.z - z)
+    let sum = 0.0
+    for i in 0..8 {
+        let dx = (i % 2).to_f64()
+        let dy = (i / 2 % 2).to_f64()
+        let dz = (i / 4).to_f64()
+        let k = (if dx > 0.0 { fx } else { 1.0 - fx }) * (if dy > 0.0 { fy } else { 1.0 - fy }) * (if dz > 0.0 { fz } else { 1.0 - fz })
+        sum += k * hash(x + dx, y + dy, z + dz, salt)
+    }
+    sum * 2.0 - 1.0
+}
+
+/// Position within a repeat of length 1, from -1 to 1.
+priv fn wave(x: f64) -> f64 { (x - std.f64.floor(x)) * 2.0 - 1.0 }
+
+/// The surface at `p` with its pattern: a tilt of the normal, and changes of color and polish.
+priv fn Surface.detail(s: Surface, p: V3, n: V3, mut rng: Rng) -> Surface {
+    if s.pattern == 0 { return s }
+    let q = p.mul(1.0 / s.grid)
+    // Beyond this many repeats the grid cells could no longer be told apart.
+    if !(q.len() < 1.0e6) { return s }
+    // Flat patterns are laid along the axis that the surface faces; on slopes, samples mix two of them.
+    let wx = std.f64.pow(std.f64.abs(n.x), 8.0)
+    let wy = std.f64.pow(std.f64.abs(n.y), 8.0)
+    let wz = std.f64.pow(std.f64.abs(n.z), 8.0)
+    let pick = rng.raw() * (wx + wy + wz)
+    let ex = v3(1.0, 0.0, 0.0)
+    let ey = v3(0.0, 1.0, 0.0)
+    let ez = v3(0.0, 0.0, 1.0)
+    let axes = if pick < wx { (ey, ez) } else if pick < wx + wy { (ex, ez) } else { (ex, ey) }
+    let (eu, ev) = axes
+    let u = q.dot(eu)
+    let v = q.dot(ev)
+    match s.pattern {
+        1 => {
+            // Carbon: a 2/2 twill, four strands to a repeat, each strand over two and under two.
+            let i = std.f64.floor(u * 4.0)
+            let j = std.f64.floor(v * 4.0)
+            let turn = (i + j) - 4.0 * std.f64.floor((i + j) / 4.0)
+            let along_v = turn < 2.0
+            let across = wave(if along_v { u * 4.0 } else { v * 4.0 })
+            // Counts along the strand from the middle of the stretch that lies on top.
+            let along = (turn - (if along_v { 0.0 } else { 2.0 }) + (if along_v { v * 4.0 - j } else { u * 4.0 - i })) - 1.0
+            let (side, run) = if along_v { (eu, ev) } else { (ev, eu) }
+            let bump = side.mul(across * 0.28).add(run.mul(along * 0.22))
+            let shade = (if along_v { 1.35 } else { 0.75 }) * (1.0 - 0.5 * std.f64.pow(std.f64.abs(across), 6.0))
+            Surface { base: s.base.mul(shade).min(rgb(1.0)), bump, ..s }
+        }
+        2 => {
+            // Brushed: long fine scratches, `grid` apart at most.
+            let a = noise(v3(u * 0.05, v * 2.0, 0.0), 1)
+            let b = noise(v3(u * 0.12, v * 7.0, 0.0), 2)
+            Surface { bump: ev.mul(a * 0.10 + b * 0.14), alpha: std.f64.min(1.0, s.alpha * (1.1 + 0.4 * b)), base: s.base.mul(1.0 - 0.10 * std.f64.abs(a + b)), ..s }
+        }
+        3 => {
+            // Knurl: small pyramids between two sets of diagonal grooves.
+            let a = wave((u + v) * 0.7071067811865476)
+            let b = wave((u - v) * 0.7071067811865476)
+            let on_a = std.f64.abs(a) > std.f64.abs(b)
+            let k = if on_a { a } else { b }
+            let tilt = 0.75 * std.f64.clamp(k * 8.0, -1.0, 1.0)
+            let bump = (if on_a { eu.add(ev) } else { eu.sub(ev) }).mul(tilt * 0.7071067811865476)
+            Surface { bump, base: s.base.mul(1.0 - 0.75 * std.f64.smoothstep(0.7, 1.0, std.f64.abs(k))), ..s }
+        }
+        4 => {
+            // Grain: soft bumps of two sizes.
+            let r = q.mul(2.3)
+            let bump = v3(noise(q, 1) + noise(r, 4), noise(q, 2) + noise(r, 5), noise(q, 3) + noise(r, 6))
+            Surface { bump: bump.mul(0.09), ..s }
+        }
+        _ => {
+            // Flakes: each belongs to the nearest of some scattered points and leans its own way.
+            let best = 1.0e9
+            let cell = q
+            let low = v3(std.f64.floor(q.x - 0.5), std.f64.floor(q.y - 0.5), std.f64.floor(q.z - 0.5))
+            for i in 0..8 {
+                let c = low.add(v3((i % 2).to_f64(), (i / 2 % 2).to_f64(), (i / 4).to_f64()))
+                let at = c.add(v3(0.25 + 0.5 * hash(c.x, c.y, c.z, 1), 0.25 + 0.5 * hash(c.x, c.y, c.z, 2), 0.25 + 0.5 * hash(c.x, c.y, c.z, 3)))
+                let d = at.sub(q).len()
+                if d < best {
+                    best = d
+                    cell = c
+                }
+            }
+            let lean = v3(hash(cell.x, cell.y, cell.z, 4), hash(cell.x, cell.y, cell.z, 5), hash(cell.x, cell.y, cell.z, 6)).mul(2.0).sub(rgb(1.0))
+            let shine = 0.5 + 0.5 * hash(cell.x, cell.y, cell.z, 7)
+            Surface { bump: lean.mul(0.28), metallic: std.f64.max(s.metallic, shine), base: s.base.lerp(rgb(0.8), 0.22 * shine), alpha: std.f64.min(s.alpha, 0.12), ..s }
+        }
+    }
+}
+
+// ---- Light transport ----
+
+/// The room behind the softboxes, as seen in reflections and as soft fill light.
+priv fn room(d: V3) -> V3 {
+    let t = std.f64.smoothstep(-0.2, 0.9, d.z)
+    v3(0.16, 0.165, 0.175).lerp(v3(0.5, 0.52, 0.56), t)
+}
+
+/// Where a ray lands: point, surface, shading normal, true normal and a safe start for the next ray.
+@derive(Copy)
+priv struct Spot { p: V3, n: V3, flat: V3, start: V3, mat: Surface, t: f64, inside: bool }
+
+/// Raises `p` onto the plane through corner `q` with normal `n`, if it lies below.
+priv fn lift(p: V3, q: V3, n: V3) -> V3 { p.sub(n.mul(std.f64.min(0.0, p.sub(q).dot(n)))) }
+
+priv fn Studio.find(s: Studio, o: V3, d: V3, first: bool) -> Option<Spot> {
+    let far = 1.0e30
+    let floor_t = if d.z < 0.0 { (s.ground - o.z) / d.z } else { far }
+    if floor_t <= 0.0 { floor_t = far }
+    let hit = s.bvh.trace(o, d, floor_t, false)
+    if hit.id == MISS {
+        if floor_t == far { return .None }
+        let p = o.add(d.mul(floor_t))
+        let up = v3(0.0, 0.0, 1.0)
+        return .Some(Spot { p, n: up, flat: up, start: p.add(up.mul(s.radius * 1e-6)), mat: GROUND, t: floor_t, inside: false })
+    }
+    let i = hit.id.to_u64()
+    let sh = s.shading[i]
+    let tri = s.bvh.patch(hit.at)
+    let a = tri.a.wide()
+    let b = tri.b.wide()
+    let c = tri.c.wide()
+    let na = unpack_normal(sh.na)
+    let nb = unpack_normal(sh.nb)
+    let nc = unpack_normal(sh.nc)
+    let p = o.add(d.mul(hit.t))
+    let w = 1.0 - hit.u - hit.v
+    let n = na.mul(w).add(nb.mul(hit.u)).add(nc.mul(hit.v)).unit()
+    let flat = b.sub(a).cross(c.sub(a)).unit()
+    // Starting from the smooth surface instead of the facet avoids dark bands on curved parts.
+    let start = lift(p, a, na).mul(w).add(lift(p, b, nb).mul(hit.u)).add(lift(p, c, nc).mul(hit.v))
+    if first {
+        // Only the closest rim counts, and the closest one facing elsewhere, as at the corner of a box.
+        // Adding up neighbors along one edge would brighten every joint between them.
+        let bend = n
+        let first_n = rgb(0.0)
+        for turn in 0..2 {
+            let best = 0.0
+            let other = rgb(0.0)
+            for k in s.near_start[i].to_u64()..s.near_start[i + 1].to_u64() {
+                let r = s.rims[s.near[k].to_u64()]
+                let from = r.a.wide()
+                let e = r.b.wide().sub(from)
+                let along = std.f64.clamp(p.sub(from).dot(e) / std.f64.max(e.dot(e), 1e-300), 0.0, 1.0)
+                // On the edge itself both faces count the same, so the two sides meet smoothly.
+                let share = 0.5 * (1.0 - p.sub(from).sub(e.mul(along)).len() / r.soft.to_f64())
+                if share <= best { continue }
+                let rn = unpack_normal(r.na).lerp(unpack_normal(r.nb), along)
+                if turn == 1 && rn.dot(first_n) > CREASE_COS { continue }
+                best = share
+                other = rn
+            }
+            if best <= 0.0 { break }
+            bend = bend.add(other.mul(best / (1.0 - best)))
+            first_n = other
+        }
+        if bend.len() > 0.01 { n = bend.unit() }
+    }
+    let v = d.mul(-1.0)
+    let inside = flat.dot(v) < 0.0
+    if inside {
+        flat = flat.mul(-1.0)
+        n = n.mul(-1.0)
+        start = p
+    }
+    let facing = n.dot(v)
+    if facing < 0.01 { n = n.add(v.mul(0.01 - facing)).unit() }
+    .Some(Spot { p, n, flat, start: start.add(flat.mul(s.radius * 1e-6)), mat: s.mats[sh.mat.to_u64()], t: hit.t, inside })
+}
+
+/// Light arriving along a ray that leaves a surface and hits a softbox before anything else.
+priv fn Studio.lamp_hit(s: Studio, o: V3, d: V3, far: f64) -> Option<(V3, f64)> {
+    let best: Option<(V3, f64)> = .None
+    let near = far
+    for l in s.lights {
+        let c = 0.0 - d.dot(l.n)
+        if c <= 1e-6 { continue }
+        let t = o.sub(l.o).dot(l.n) / c
+        if t <= 0.0 || t >= near { continue }
+        let q = o.add(d.mul(t)).sub(l.o)
+        let a = q.dot(l.u) / l.u.dot(l.u)
+        let b = q.dot(l.v) / l.v.dot(l.v)
+        if a < 0.0 || a > 1.0 || b < 0.0 || b > 1.0 { continue }
+        near = t
+        best = .Some((l.power, t * t / (c * l.area * s.lights.len().to_f64()) * (1.0 - s.bulb_odds())))
+    }
+    best
+}
+
+/// What one camera ray returns, with the first surface's color and normal to guide the denoiser.
+@derive(Copy)
+priv struct Seen { light: V3, base: V3, n: V3, t: f64 }
+
+const MAX_BOUNCES: u64 = 6
+/// Glass surfaces a path may cross in all, on top of its bounces.
+const MAX_GLASS: u64 = 12
+
+/// How often a light sample goes to a glowing part instead of a softbox.
+priv fn Studio.bulb_odds(s: Studio) -> f64 { if s.bulbs.is_empty() { 0.0 } else { 0.5 } }
+
+/// One point on a light: direction, distance, brightness, and the chance of picking that direction.
+priv fn Studio.aim(s: Studio, from: V3, mut rng: Rng) -> Option<(V3, f64, V3, f64)> {
+    let pick = rng.next()
+    let r1 = rng.next()
+    let r2 = rng.next()
+    let odds = s.bulb_odds()
+    let q = from
+    let n = from
+    let power = from
+    let density = 0.0
+    if pick < odds {
+        let lo: u64 = 0
+        let hi = s.bulbs.len() - 1
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if s.bulbs[mid].share < pick / odds { lo = mid + 1 } else { hi = mid }
+        }
+        let l = s.bulbs[lo]
+        let a = l.tri.a.wide()
+        let e1 = l.tri.b.wide().sub(a)
+        let e2 = l.tri.c.wide().sub(a)
+        let k = std.f64.sqrt(r1)
+        q = a.add(e1.mul(k * (1.0 - r2))).add(e2.mul(k * r2))
+        n = e1.cross(e2).unit()
+        power = l.light
+        density = odds * power.lum() / s.bulb_power
+    } else {
+        let count = s.lights.len().to_f64()
+        let l = s.lights[std.num.min(((pick - odds) / (1.0 - odds) * count).to_u64(), s.lights.len() - 1)]
+        q = l.o.add(l.u.mul(r1)).add(l.v.mul(r2))
+        n = l.n
+        power = l.power
+        density = (1.0 - odds) / (l.area * count)
+    }
+    let to = q.sub(from)
+    let dist = to.len()
+    let d = to.mul(1.0 / std.f64.max(dist, 1e-300))
+    let c = 0.0 - d.dot(n)
+    if !(c > 1e-6) { return .None }
+    .Some((d, dist, power, density * dist * dist / c))
+}
+
+/// How much light gets from `o` to a lamp at `dist`: none past solid things, and a tinted part through glass.
+/// Shadow rays go straight through glass, so what it focuses is spread out evenly.
+priv fn Studio.passes(s: Studio, o: V3, d: V3, dist: f64) -> V3 {
+    let hit = s.bvh.trace(o, d, dist, true)
+    if hit.id == MISS { return rgb(1.0) }
+    let left = rgb(1.0)
+    if !s.has_glass || s.mats[s.shading[hit.id.to_u64()].mat.to_u64()].glass == 0.0 { return rgb(0.0) }
+    let from = o
+    let far = dist
+    for _ in 0..MAX_GLASS {
+        let x = s.bvh.trace(from, d, far, false)
+        if x.id == MISS { return left }
+        let m = s.mats[s.shading[x.id.to_u64()].mat.to_u64()]
+        if m.glass == 0.0 { break }
+        let t = s.bvh.patch(x.at)
+        let c = std.f64.abs(t.b.wide().sub(t.a.wide()).cross(t.c.wide().sub(t.a.wide())).unit().dot(d))
+        left = left.times(m.tint()).mul(m.glass * (1.0 - glass_split(c, 1.0 / GLASS_INDEX).0))
+        let step = x.t + s.radius * 1e-6
+        from = from.add(d.mul(step))
+        far -= step
+    }
+    rgb(0.0)
+}
+
+/// What one glass surface lets through; a ray meets two on its way through a part.
+priv fn Surface.tint(s: Surface) -> V3 { v3(std.f64.sqrt(s.base.x), std.f64.sqrt(s.base.y), std.f64.sqrt(s.base.z)) }
+
+priv fn Studio.look(s: Studio, from: V3, dir: V3, backdrop: V3, mut rng: Rng) -> Seen {
+    let o = from
+    let d = dir
+    let light = rgb(0.0)
+    let through = rgb(1.0)
+    let out = Seen { light, base: rgb(1.0), n: rgb(0.0), t: 0.0 }
+    let pdf = 0.0
+    // After a rough bounce, sharp reflections are blurred a little; they would only add sparkles.
+    let blur = 0.0
+    // Bounces off anything but glass.
+    let depth: u64 = 0
+    // The camera still looks straight at things, perhaps through glass.
+    let direct = true
+    // The last surface was glass, where no light was sampled.
+    let clear = false
+    for bounce in 0..(MAX_BOUNCES + MAX_GLASS) {
+        let found = s.find(o, d, bounce == 0)
+        let far = if found is .Some(x) { x.t } else { 1.0e30 }
+        if bounce > 0 {
+            if s.lamp_hit(o, d, far) is .Some(lamp) {
+                // Light that reaches a surface through glass was already counted by `passes`.
+                let w = if !clear { pdf * pdf / (pdf * pdf + lamp.1 * lamp.1) } else if depth > 0 { 0.0 } else { 1.0 }
+                light = light.add(through.times(lamp.0).mul(w))
+                break
+            }
+        }
+        let .Some(x) = found else {
+            light = light.add(through.times(if direct { backdrop } else { room(d) }))
+            break
+        }
+        let v = d.mul(-1.0)
+        let m = x.mat.detail(x.p, x.n, mut rng)
+        m = Surface { alpha: std.f64.max(m.alpha, blur), ..m }
+        if bounce == 0 { out = Seen { base: m.base, n: x.n.add(m.bump).unit(), t: x.t, ..out } }
+        if direct && x.p.z <= s.ground + s.radius * 1e-9 {
+            // The floor fades into the backdrop, like a curved studio wall.
+            let away = v3(x.p.x, x.p.y, 0.0).len() / s.radius
+            let fade = std.f64.smoothstep(1.3, 4.5, away)
+            light = light.add(through.times(backdrop).mul(fade))
+            through = through.mul(1.0 - fade)
+            if fade >= 1.0 { break }
+        }
+        if m.glow > 0.0 && !x.inside {
+            let e = x.mat.base.mul(m.glow)
+            let lp = s.bulb_odds() * e.lum() / s.bulb_power * x.t * x.t / std.f64.max(x.flat.dot(v), 1e-6)
+            let w = if bounce == 0 || (clear && depth == 0) { 1.0 } else if clear { 0.0 } else { pdf * pdf / (pdf * pdf + lp * lp) }
+            light = light.add(through.times(e).mul(w))
+        }
+        if m.glass > 0.0 && (x.inside || rng.raw() < m.glass) {
+            let h = facet(x.n.add(m.bump).unit(), v, m.alpha, rng.next(), rng.next())
+            let c = v.dot(h)
+            if c <= 0.0 { break }
+            let eta = if x.inside { GLASS_INDEX } else { 1.0 / GLASS_INDEX }
+            let (mirrored, t) = glass_split(c, eta)
+            clear = true
+            if rng.next() < mirrored {
+                d = h.mul(2.0 * c).sub(v).unit()
+                if d.dot(x.flat) <= 0.0 { break }
+                o = x.start
+                direct = false
+            } else {
+                d = h.mul(eta * c - t).sub(v.mul(eta)).unit()
+                if d.dot(x.flat) >= 0.0 { break }
+                o = x.p.sub(x.flat.mul(s.radius * 1e-6))
+                through = through.times(m.tint())
+            }
+            continue
+        }
+        direct = false
+        clear = false
+        if s.aim(x.start, mut rng) is .Some(l) {
+            if l.0.dot(x.flat) > 0.0 {
+                let (f, fp) = m.eval(x.n, v, l.0)
+                if fp > 0.0 {
+                    let open = s.passes(x.start, l.0, l.1 * 0.9999)
+                    if open.lum() > 0.0 {
+                        let w = l.3 * l.3 / (l.3 * l.3 + fp * fp)
+                        let add = through.times(f).times(l.2).times(open).mul(w / l.3)
+                        light = light.add(if depth == 0 { add } else { add.mul(std.f64.min(1.0, 6.0 / std.f64.max(add.lum(), 1e-9))) })
+                    }
+                }
+            }
+        }
+        let next = m.sample(x.n, v, mut rng)
+        if next.dot(x.flat) <= 0.0 { break }
+        let (f, fp) = m.eval(x.n, v, next)
+        if fp <= 1e-9 { break }
+        through = through.times(f.mul(1.0 / fp))
+        if fp < 2.0 { blur = 0.2 }
+        if depth >= 2 {
+            let live = std.f64.min(0.95, std.f64.max(through.x, std.f64.max(through.y, through.z)))
+            if rng.next() >= live { break }
+            through = through.mul(1.0 / live)
+        }
+        depth += 1
+        if depth >= MAX_BOUNCES { break }
+        pdf = fp
+        o = x.start
+        d = next
+    }
+    Seen { light, ..out }
+}
+
+// ---- Image ----
+
+/// One pixel in 32 bytes. Color and normal guides are averages, scaled to 16 bits.
+@derive(Copy)
+priv struct Dot { r: f32, g: f32, b: f32, noise: f32, t: f32, ar: u16, ag: u16, ab: u16, nx: i16, ny: i16, nz: i16 }
+
+priv fn apart(a: u16, b: u16) -> u32 { if a > b { (a - b).to_u32() } else { (b - a).to_u32() } }
+priv fn unit16(x: f64) -> u16 { (std.f64.clamp(x, 0.0, 1.0) * 65535.0 + 0.5).to_u16() }
+
+/// Half the height of the picture at distance 1.
+const LENS: f64 = 0.2
+
+/// Rows finished at a time, and the rows around them that the three smoothing passes look at.
+/// Rows finished at a time, and the rows above and below that the noise passes look at.
+const STRIP: u64 = 32
+const REACH: u64 = 14
+
+/// A final-quality PNG of one view. `Quad` has no single camera, so it is shown as `Iso`.
+pub fn render_final(parts: Vec<Part>, view: View, w: u64, h: u64, samples: u64, focus: str = "") -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    if w < 64 || h < 64 || w > 4096 || h > 4096 { fail Error { msg: "image sides must be 64 to 4096" } }
+    if samples < 1 || samples > 4096 { fail Error { msg: "samples must be 1 to 4096" } }
+    if parts.is_empty() { fail Error { msg: "nothing to render" } }
+    let shown = framed(parts, focus)?
+    let (right, up, back) = view.axes()
+    let cam = place_camera(parts, shown, right, up, back, w.to_f64() / h.to_f64())
+    let s = Studio.new(parts, right, back)
+    let picture = Rows.new(w, h)
+    let stride = picture.stride()
+    // Traced rows that are still needed: `first` up to the last one traced. Never more than a strip
+    // and the rows on both sides, so the room is set aside once.
+    let dots: Vec<Dot> = Vec.with_capacity((STRIP + 2 * REACH) * w)
+    let first: u64 = 0
+    let done: u64 = 0
+    while done < h {
+        let to = std.num.min(done + STRIP, h)
+        trace_rows(s, cam, w, h, first, std.num.min(to + REACH, h), samples, mut dots)
+        let rows = dots.len() / w
+        // Each pass only makes the rows that the next one looks at.
+        let above = done - first
+        let below = to - first
+        let a1 = std.num.max(above, 12) - 12
+        let a2 = std.num.max(above, 8) - 8
+        let one = smooth_noise(dots, 0, w, rows, 1, a1, std.num.min(below + 12, rows))
+        let two = smooth_noise(one, a1, w, rows, 2, a2, std.num.min(below + 8, rows))
+        let last = smooth_noise(two, a2, w, rows, 4, above, below)
+        for i in 0..last.len() {
+            let p = last[i]
+            let c = tone(v3(p.r.to_f64(), p.g.to_f64(), p.b.to_f64()))
+            let o = (done + i / w) * stride + pixel_at(i % w)
+            picture.bytes[o] = to_srgb(c.x)
+            picture.bytes[o + 1] = to_srgb(c.y)
+            picture.bytes[o + 2] = to_srgb(c.z)
+        }
+        done = to
+        let keep = if to > REACH { to - REACH } else { 0 }
+        let gone = (keep - first) * w
+        for i in gone..dots.len() { dots[i - gone] = dots[i] }
+        dots.truncate(dots.len() - gone)
+        first = keep
+    }
+    Rows.png(move picture)
+}
+
+/// Position from the middle of the scene, axes, and half the width and height of the view at distance 1.
+@derive(Copy)
+priv struct Camera { eye: V3, right: V3, up: V3, back: V3, wide: f64, tall: f64 }
+
+/// Traces the rows after those in `dots`, which start at row `first`, up to row `to`, and adds them.
+priv fn trace_rows(s: Studio, cam: Camera, w: u64, h: u64, first: u64, to: u64, samples: u64, mut dots: Vec<Dot>) needs { std.tasks.Tasks } {
+    let start = dots.len()
+    let from = first + start / w
+    if to <= from { return }
+    for _ in 0..(to - from) * w { dots.push(Dot { r: 0.0, g: 0.0, b: 0.0, noise: 0.0, t: 0.0, ar: 0, ag: 0, ab: 0, nx: 0, ny: 0, nz: 0 }) }
+    std.tasks.par_for_chunks_mut(mut dots.slice_mut(start, dots.len()), 64) { chunk, mut row =>
+        for i in 0..row.len() {
+            let x = (chunk * 64 + i) % w
+            let y = from + (chunk * 64 + i) / w
+            let rng = Rng.new(x, y)
+            let sum = Seen { light: rgb(0.0), base: rgb(0.0), n: rgb(0.0), t: 0.0 }
+            let squares = 0.0
+            for k in 0..samples {
+                rng.start(k)
+                let px = (x.to_f64() + rng.next()) / w.to_f64() * 2.0 - 1.0
+                let py = 1.0 - (y.to_f64() + rng.next()) / h.to_f64() * 2.0
+                let d = cam.right.mul(px * cam.wide).add(cam.up.mul(py * cam.tall)).sub(cam.back).unit()
+                let shade = rgb(1.0 - 0.22 * (px * px + py * py))
+                let a = s.look(cam.eye, d, v3(0.27, 0.278, 0.295).times(shade), mut rng)
+                // A single very bright sample would leave a white dot.
+                let lum = a.light.lum()
+                let light = a.light.mul(std.f64.min(1.0, 24.0 / std.f64.max(lum, 1e-9)))
+                squares += light.lum() * light.lum()
+                sum = Seen { light: sum.light.add(light), base: sum.base.add(a.base), n: sum.n.add(a.n), t: sum.t + a.t }
+            }
+            let k = 1.0 / samples.to_f64()
+            let c = sum.light.mul(k)
+            let base = sum.base.mul(k)
+            let n = sum.n.mul(k * 32767.0)
+            let spread = std.f64.max(0.0, squares * k - c.lum() * c.lum()) * k
+            row[i] = Dot {
+                r: c.x.to_f32(), g: c.y.to_f32(), b: c.z.to_f32(), noise: spread.to_f32(), t: (sum.t * k / s.radius).to_f32()
+                ar: unit16(base.x), ag: unit16(base.y), ab: unit16(base.z)
+                nx: n.x.to_i16(), ny: n.y.to_i16(), nz: n.z.to_i16()
+            }
+        }
+    }
+}
+
+/// Backs the camera up until the parts `shown.0..shown.1` fit, then centers the picture on what it sees.
+/// If other parts would be behind the camera, it stands back further and zooms in.
+priv fn place_camera(parts: Vec<Part>, shown: (u64, u64), right: V3, up: V3, back: V3, shape: f64) -> Camera {
+    let all = Bounds.of([])
+    let own = all
+    for i in 0..parts.len() {
+        let b = Bounds.of(parts[i].mesh.verts)
+        all = all.join(b)
+        if i >= shown.0 && i < shown.1 { own = own.join(b) }
+    }
+    let center = all.lo.add(all.hi).mul(0.5)
+    let wide = LENS * shape * 0.9
+    let tall = LENS * 0.86
+    let aim = own.lo.add(own.hi).mul(0.5)
+    let dist: f64 = 0.0
+    let inf = std.f64.INFINITY
+    for _ in 0..6 {
+        dist = 0.0
+        for i in shown.0..shown.1 {
+            for q in parts[i].mesh.verts {
+                let r = q.sub(aim)
+                dist = std.f64.max(dist, r.dot(back) + std.f64.max(std.f64.abs(r.dot(right)) / wide, std.f64.abs(r.dot(up)) / tall))
+            }
+        }
+        let lo = v3(inf, inf, 0.0)
+        let hi = v3(0.0 - inf, 0.0 - inf, 0.0)
+        for i in shown.0..shown.1 {
+            for q in parts[i].mesh.verts {
+                let r = q.sub(aim)
+                let k = 1.0 / (dist - r.dot(back))
+                let e = v3(r.dot(right) * k, r.dot(up) * k, 0.0)
+                lo = lo.min(e)
+                hi = hi.max(e)
+            }
+        }
+        aim = aim.add(right.mul((lo.x + hi.x) * 0.5 * dist)).add(up.mul((lo.y + hi.y) * 0.5 * dist))
+    }
+    let clear = 0.0
+    for p in parts {
+        for q in p.mesh.verts { clear = std.f64.max(clear, q.sub(aim).dot(back)) }
+    }
+    let zoom: f64 = 1.0
+    if clear >= dist {
+        dist = clear + all.hi.sub(all.lo).len() * 0.1
+        zoom = 0.0
+        for i in shown.0..shown.1 {
+            for q in parts[i].mesh.verts {
+                let r = q.sub(aim)
+                zoom = std.f64.max(zoom, std.f64.max(std.f64.abs(r.dot(right)) / wide, std.f64.abs(r.dot(up)) / tall) / (dist - r.dot(back)))
+            }
+        }
+    }
+    Camera { eye: aim.add(back.mul(dist)).sub(center), right, up, back, wide: LENS * shape * zoom, tall: LENS * zoom }
+}
+
+/// Averages neighbors that show the same surface, but only as far as their measured noise allows.
+/// `dots` holds rows from `start` of a strip `h` rows tall; the result holds rows `from..to`. Only
+/// rows within `step * 2` of those are read, so `dots` needs no others.
+priv fn smooth_noise(dots: Vec<Dot>, start: u64, w: u64, h: u64, step: u64, from: u64, to: u64) -> Vec<Dot> needs { std.tasks.Tasks } {
+    let out: Vec<Dot> = Vec.filled((to - from) * w, Dot { r: 0.0, g: 0.0, b: 0.0, noise: 0.0, t: 0.0, ar: 0, ag: 0, ab: 0, nx: 0, ny: 0, nz: 0 })
+    let have = start + dots.len() / w
+    std.tasks.par_for_chunks_mut(mut out, w) { k, mut row =>
+        let y = from + k
+        for x in 0..w {
+            let p = dots[(y - start) * w + x]
+            let lp = v3(p.r.to_f64(), p.g.to_f64(), p.b.to_f64())
+            let sum = rgb(0.0)
+            let noise = 0.0
+            let total = 0.0
+            // One pixel's own noise estimate is unreliable: a pixel that missed every light looks noise-free.
+            let near: f64 = 0.0
+            let seen: f64 = 0.0
+            for j in std.num.max(std.num.max(y, 1) - 1, start)..std.num.min(std.num.min(y + 2, h), have) {
+                for i in std.num.max(x, 1) - 1..std.num.min(x + 2, w) {
+                    near += dots[(j - start) * w + i].noise.to_f64()
+                    seen += 1.0
+                }
+            }
+            let reach = 3.0 * std.f64.sqrt(near / seen) + 1e-4
+            for j in 0..5 {
+                for i in 0..5 {
+                    let qx = x + i * step
+                    let qy = y + j * step
+                    if qx < 2 * step || qy < 2 * step || qx >= w + 2 * step || qy >= h + 2 * step || qy - 2 * step < start || qy - 2 * step >= have { continue }
+                    let q = dots[(qy - 2 * step - start) * w + qx - 2 * step]
+                    let bend = p.nx.to_i64() * (p.nx.to_i64() - q.nx.to_i64()) + p.ny.to_i64() * (p.ny.to_i64() - q.ny.to_i64()) + p.nz.to_i64() * (p.nz.to_i64() - q.nz.to_i64())
+                    let base = apart(p.ar, q.ar) + apart(p.ag, q.ag) + apart(p.ab, q.ab)
+                    // Both limits are 0.02 in the 16-bit scale.
+                    if bend > 21_473_525 || bend < -21_473_525 || base > 1311 || std.f32.abs(p.t - q.t) > 0.03 { continue }
+                    let lq = v3(q.r.to_f64(), q.g.to_f64(), q.b.to_f64())
+                    let gap = std.f64.abs(lq.lum() - lp.lum()) / reach
+                    let far = (i.to_f64() - 2.0) * (i.to_f64() - 2.0) + (j.to_f64() - 2.0) * (j.to_f64() - 2.0)
+                    let k = std.f64.exp(0.0 - gap * gap - far * 0.4)
+                    sum = sum.add(lq.mul(k))
+                    noise += q.noise.to_f64() * k * k
+                    total += k
+                }
+            }
+            let c = sum.mul(1.0 / total)
+            row[x] = Dot { r: c.x.to_f32(), g: c.y.to_f32(), b: c.z.to_f32(), noise: (noise / (total * total)).to_f32(), ..p }
+        }
+    }
+    out
+}
+
+/// Khronos PBR Neutral: leaves normal colors alone and rolls highlights off to white.
+priv fn tone(c: V3) -> V3 {
+    let low = std.f64.min(c.x, std.f64.min(c.y, c.z))
+    let c1 = c.sub(rgb(if low < 0.08 { low - 6.25 * low * low } else { 0.04 }))
+    let peak = std.f64.max(c1.x, std.f64.max(c1.y, c1.z))
+    if peak < 0.76 { return c1 }
+    let squeezed = 1.0 - 0.24 * 0.24 / (peak + 0.24 - 0.76)
+    let pale = 1.0 - 1.0 / (0.15 * (peak - squeezed) + 1.0)
+    c1.mul(squeezed / peak).lerp(rgb(squeezed), pale)
+}

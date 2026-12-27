@@ -1,0 +1,26 @@
+namespace bloody3d
+
+/// Runs the script blocks of the agent skill, each page from top to bottom, so that they stay true to
+/// the language. Finishes, `def name(s) = s | mat(...)`, are put on a box, or a mistake in one that
+/// no block uses would go unseen.
+test "the scripts in the skill run" {
+    provide { std.sys.Host } {
+        for page in ["SKILL.md", "references/recipes.md", "references/materials.md", "references/fits.md"] {
+            let scene = Scene.new()
+            let finishes: u64 = 0
+            for block in std.text.split(std.sys.Fs.read_text("skills/bloody3d/$page")?, "```b3d")[1..] {
+                let code = std.text.split(block, "```")[0].clone()
+                scene.eval(code)?
+                for line in std.text.lines(code) {
+                    if line.starts_with("def ") && line.contains("(s) = s | mat(") {
+                        finishes += 1
+                        scene.eval("finish_$finishes = ${line[4..(line.find("(") ?? 4)]}(box(1, 1, 1))")?
+                    }
+                }
+            }
+            let parts = scene.parts()
+            assert !parts.is_empty()
+            for p in parts { p.mesh.require_solid(p.name)? }
+        }
+    }
+}

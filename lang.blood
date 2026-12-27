@@ -1,0 +1,911 @@
+/// The script language: a small subset of Sculta's pipe syntax, evaluated while it is parsed.
+/// A list comprehension reads its body once without running it, then rewinds and runs it per item.
+namespace bloody3d
+
+pub enum Val { Num(f64), Str(str), List(Vec<Val>), Solid(Mesh), Def(Def) }
+
+/// A function of the script: parameters with their defaults, and the tokens of its expression.
+pub struct Def { pub params: Vec<(str, Option<Val>)>, pub body: Vec<Tok> }
+
+/// Named values of a session. Solids whose name does not start with `_` are the parts.
+pub struct Scene { pub vars: Map<str, Val> }
+
+pub fn Scene.new() -> Scene { Scene { vars: Map.new() } }
+
+/// The parts of a scene that is not needed any more, moved out without copies. Helpers are dropped.
+pub fn Scene.into_parts(move s: Scene) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let all = Map.into_entries(move s.vars)
+    for e in mut all {
+        // The loop lends each entry, so its contents are taken out of it.
+        let (name, v) = std.mem.replace(mut e, ("", Val.Num(0.0)))
+        if !name.starts_with("_") && move v is .Solid(m) { out.push(Part { name, mesh: m }) }
+    }
+    out
+}
+
+/// Lends the parts, or the one named `only`, out of the scene without copying them. The scene keeps
+/// their names, holding nothing, until `return_parts` puts them back.
+pub fn Scene.lend_parts(mut s: Scene, only: str = "") -> Vec<Part> {
+    let names: Vec<str> = []
+    let keys = s.vars.keys_view()
+    let vals = s.vars.values_view()
+    for i in 0..keys.len() {
+        if vals[i] is .Solid(_) && !keys[i].starts_with("_") && (only.is_empty() || keys[i] == only) { names.push(keys[i].clone()) }
+    }
+    let out: Vec<Part> = []
+    for name in names {
+        let v = s.vars.replace(name.clone(), Val.Num(0.0))
+        if move v is .Some(.Solid(m)) { out.push(Part { name: name.clone(), mesh: m }) }
+    }
+    out
+}
+
+pub fn Scene.return_parts(mut s: Scene, move parts: Vec<Part>) {
+    for e in mut parts {
+        let p = std.mem.replace(mut e, Part { name: "", mesh: Mesh {} })
+        let name = p.name.clone()
+        let _ = s.vars.replace(name, .Solid(p.mesh))
+    }
+}
+
+/// What a run changed in its scene: each name it set, with the value the name had before.
+pub struct Undo { was: Vec<(str, Option<Val>)> = [] }
+
+const MAX_SCRIPT: u64 = 262_144
+const MAX_LIST: u64 = 4096
+const MAX_STEPS: u64 = 500_000
+const MAX_DEPTH: u64 = 48
+const MAX_COPIES: u64 = 256
+
+@derive(Copy, Eq)
+pub enum Kind { Num, Text, Name, Op, Line, End }
+
+pub struct Tok { pub kind: Kind, pub text: str, pub num: f64 = 0.0, pub line: u64 }
+
+priv struct Interp {
+    toks: Vec<Tok>
+    pos: u64 = 0
+    /// Above zero while reading a comprehension body without running it.
+    dry: u64 = 0
+    depth: u64 = 0
+    steps: u64 = 0
+    vars: Map<str, Val>
+    /// Loop variables, and the parameters of the function being run. Functions do not see their caller's.
+    locals: Map<str, Val>
+    /// Functions being run, to stop one that calls itself: without conditions it would never end.
+    running: Vec<str> = []
+    /// Each name set so far, with the value it had before the run: all an undo needs.
+    was: Vec<(str, Option<Val>)> = []
+    noted: Map<str, bool> = Map.new()
+}
+
+/// A value about to be kept under a name, with each solid copied. The copy is laid out afresh at its
+/// exact size, after the statement's own working memory is gone, and the original is freed: kept
+/// solids then sit together instead of among the gaps that work left behind, which measured 20%
+/// less memory for a long session.
+priv fn fresh(move v: Val) -> Val {
+    match move v {
+        .Solid(m) => .Solid(m.clone())
+        .List(items) => {
+            for x in mut items { x = fresh(std.mem.replace(mut x, Val.Num(0.0))) }
+            .List(items)
+        }
+        other => other
+    }
+}
+
+priv fn Interp.set(mut it: Interp, move name: str, move v: Val) {
+    let old = it.vars.replace(name.clone(), fresh(v))
+    // A value made earlier in the same run is dropped, so a script that reworks a name keeps one copy.
+    if !it.noted.contains(name) {
+        it.noted.insert(name.clone(), true)
+        it.was.push((name, old))
+    }
+}
+
+/// Runs `code` on top of `scene`. Nothing in the scene changes unless the whole script works.
+pub fn Scene.eval(mut scene: Scene, code: str) fails { Error } { let _ = scene.run(code)? }
+
+/// Like `eval`, returning what the run changed, so that a caller can still take it back with `undo`.
+pub fn Scene.run(mut scene: Scene, code: str) -> Undo fails { Error } {
+    let toks = scan(code)?
+    // The values move into the run and back out: a solid is never copied.
+    let it = Interp { toks, vars: std.mem.take(mut scene.vars), locals: Map.new() }
+    let failed = ""
+    try { it.run()? } catch { Error { msg } => failed = "line ${it.toks[it.pos].line}: $msg" }
+    scene.vars = std.mem.take(mut it.vars)
+    let undo = Undo { was: std.mem.take(mut it.was) }
+    if !failed.is_empty() {
+        scene.undo(move undo)
+        fail Error { msg: failed }
+    }
+    undo
+}
+
+/// Puts back what a run changed.
+pub fn Scene.undo(mut scene: Scene, move u: Undo) {
+    let i = u.was.len()
+    while i > 0 {
+        i -= 1
+        let name = u.was[i].0.clone()
+        let old = std.mem.replace(mut u.was[i].1, .None)
+        if move old is .Some(v) { scene.vars.insert(name, v) } else { let _ = scene.vars.remove(name) }
+    }
+}
+
+// ---- Tokens ----
+
+priv fn is_digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn is_name(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' }
+
+priv fn scan(code: str) -> Vec<Tok> fails { Error } {
+    if code.len() > MAX_SCRIPT { fail Error { msg: "the script is longer than $MAX_SCRIPT bytes" } }
+    let b: [u8] = code
+    let out: Vec<Tok> = []
+    let line: u64 = 1
+    let nest: i64 = 0
+    let i: u64 = 0
+    while i < b.len() {
+        let c = b[i]
+        let from = i
+        if c == '\n' {
+            if nest == 0 { out.push(Tok { kind: .Line, text: "end of line", line }) }
+            line += 1
+            i += 1
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '#' {
+            while i < b.len() && b[i] != '\n' { i += 1 }
+        } else if c == ';' {
+            out.push(Tok { kind: .Line, text: ";", line })
+            i += 1
+        } else if is_digit(c) || (c == '.' && i + 1 < b.len() && is_digit(b[i + 1])) {
+            while i < b.len() && (is_digit(b[i]) || b[i] == '.') { i += 1 }
+            if i < b.len() && (b[i] == 'e' || b[i] == 'E') {
+                i += 1
+                if i < b.len() && (b[i] == '+' || b[i] == '-') { i += 1 }
+                while i < b.len() && is_digit(b[i]) { i += 1 }
+            }
+            let text = code[from..i].clone()
+            let num = std.num.parse_f64(text) catch { _ => fail Error { msg: "line $line: bad number '$text'" } }
+            if !std.f64.is_finite(num) { fail Error { msg: "line $line: the number '$text' is too large" } }
+            out.push(Tok { kind: .Num, text, num, line })
+        } else if is_name(c) {
+            while i < b.len() && (is_name(b[i]) || is_digit(b[i])) { i += 1 }
+            out.push(Tok { kind: .Name, text: code[from..i].clone(), line })
+        } else if c == '"' || c == '\'' {
+            i += 1
+            while i < b.len() && b[i] != c && b[i] != '\n' { i += 1 }
+            if i >= b.len() || b[i] != c { fail Error { msg: "line $line: text is missing its closing quote" } }
+            out.push(Tok { kind: .Text, text: code[from + 1..i].clone(), line })
+            i += 1
+        } else {
+            let len: u64 = if c == '/' && i + 1 < b.len() && b[i + 1] == '/' { 2 } else { 1 }
+            if c >= 128 || !"()[],=|+-*/%".contains(code[i..i + 1]) { fail Error { msg: "line $line: unexpected character" } }
+            if c == '(' || c == '[' { nest += 1 }
+            if c == ')' || c == ']' { nest -= 1 }
+            i += len
+            out.push(Tok { kind: .Op, text: code[from..i].clone(), line })
+        }
+    }
+    out.push(Tok { kind: .End, text: "end of script", line })
+    out
+}
+
+priv fn Interp.is_op(it: Interp, op: str) -> bool { it.toks[it.pos].kind == .Op && it.toks[it.pos].text == op }
+priv fn Interp.is_word(it: Interp, w: str) -> bool { it.toks[it.pos].kind == .Name && it.toks[it.pos].text == w }
+
+priv fn Interp.accept(mut it: Interp, op: str) -> bool {
+    let hit = it.is_op(op)
+    if hit { it.pos += 1 }
+    hit
+}
+
+priv fn Interp.expect(mut it: Interp, op: str) fails { Error } {
+    if !it.accept(op) { fail Error { msg: "expected '$op' but found '${it.toks[it.pos].text}'" } }
+}
+
+priv fn Interp.name(mut it: Interp) -> str fails { Error } {
+    let t = it.toks[it.pos].clone()
+    if t.kind != .Name { fail Error { msg: "expected a name but found '${t.text}'" } }
+    it.pos += 1
+    t.text
+}
+
+// ---- Statements and expressions ----
+
+priv fn Interp.run(mut it: Interp) fails { Error } {
+    loop {
+        while it.toks[it.pos].kind == .Line { it.pos += 1 }
+        if it.toks[it.pos].kind == .End { return }
+        if it.is_word("def") && it.toks[it.pos + 1].kind == .Name {
+            it.define()?
+            continue
+        }
+        let named = it.toks[it.pos].kind == .Name && it.toks[it.pos + 1].kind == .Op && it.toks[it.pos + 1].text == "="
+        // An unnamed solid still shows up, as `part`.
+        let name = if named { it.name()? } else { "part" }
+        if named { it.expect("=")? }
+        let v = it.expr()?
+        let kind = it.toks[it.pos].kind
+        if kind != .Line && kind != .End { fail Error { msg: "unexpected '${it.toks[it.pos].text}'" } }
+        if !named && !(v is .Solid(_)) { fail Error { msg: "this line does nothing; name its value, or wrap a long sum in ( ) to continue it" } }
+        it.set(name, v)
+    }
+}
+
+/// `def name(a, b=1) = expression`. The body is read once to find mistakes and its end.
+priv fn Interp.define(mut it: Interp) fails { Error } {
+    it.pos += 1
+    let name = it.name()?
+    it.expect("(")?
+    let params: Vec<(str, Option<Val>)> = []
+    while !it.is_op(")") {
+        let p = it.name()?
+        if std.slice.any(params, { q => q.0 == p }) { fail Error { msg: "def $name lists '$p' twice" } }
+        let given: Option<Val> = if it.accept("=") { .Some(it.expr()?) } else { .None }
+        params.push((p, given))
+        if !it.accept(",") { break }
+    }
+    it.expect(")")?
+    it.expect("=")?
+    let from = it.pos
+    it.dry += 1
+    let _ = it.expr()?
+    it.dry -= 1
+    if it.toks[it.pos].kind != .Line && it.toks[it.pos].kind != .End { fail Error { msg: "unexpected '${it.toks[it.pos].text}'" } }
+    let body = [it.toks[i].clone() for i in from..it.pos]
+    body.push(Tok { kind: .End, text: "end of def", line: it.toks[it.pos].line })
+    it.set(name, .Def(Def { params, body }))
+}
+
+/// Runs a function of the script with its own parameters.
+priv fn Interp.run_def(mut it: Interp, name: str, d: Def, a: Args) -> Val fails { Error } {
+    if it.running.contains(name) { fail Error { msg: "def '$name' calls itself, which would never end" } }
+    let locals = a.bind(name, [p.0.clone() for p in d.params])?.vals.clone()
+    for p in d.params {
+        if locals.contains(p.0) { continue }
+        let .Some(v) = p.1 else { fail Error { msg: "$name needs '${p.0}'" } }
+        locals.insert(p.0.clone(), v.clone())
+    }
+    let toks = std.mem.replace(mut it.toks, d.body.clone())
+    let pos = it.pos
+    let outer = std.mem.replace(mut it.locals, move locals)
+    it.pos = 0
+    it.running.push(name.clone())
+    let line: u64 = 0
+    let done = try { it.expr()? } catch {
+        Error { msg } => {
+            line = it.toks[it.pos].line
+            it.toks = toks
+            it.pos = pos - 1
+            fail Error { msg: "in '$name' (its line $line): $msg" }
+        }
+    }
+    it.running.truncate(it.running.len() - 1)
+    it.toks = toks
+    it.pos = pos
+    it.locals = outer
+    done
+}
+
+/// A sum with any number of `| op(...)` steps. A line that starts with `|` continues the one before.
+priv fn Interp.expr(mut it: Interp) -> Val fails { Error } {
+    it.depth += 1
+    if it.depth > MAX_DEPTH { fail Error { msg: "too many nested brackets or functions" } }
+    let v = it.sum()?
+    loop {
+        let look = it.pos
+        while it.toks[look].kind == .Line { look += 1 }
+        if !(it.toks[look].kind == .Op && it.toks[look].text == "|") { break }
+        it.pos = look + 1
+        let op = it.name()?
+        let args = it.args()?
+        if it.dry == 0 {
+            let .Solid(m) = v else { fail Error { msg: "'| $op' needs a solid on its left" } }
+            v = .Solid(pipe_op(op, m, args)?)
+        }
+    }
+    it.depth -= 1
+    v
+}
+
+priv fn Interp.sum(mut it: Interp) -> Val fails { Error } {
+    let v = it.product()?
+    while it.is_op("+") || it.is_op("-") {
+        let plus = it.is_op("+")
+        it.pos += 1
+        let r = it.product()?
+        if it.dry > 0 { continue }
+        if v is .List(a) && r is .List(b) && plus {
+            let joined = a.clone()
+            for x in b { joined.push(x.clone()) }
+            v = .List(joined)
+            continue
+        }
+        let x = to_num(v, "+ and -")?
+        let y = to_num(r, "+ and -")?
+        v = .Num(if plus { x + y } else { x - y })
+    }
+    v
+}
+
+priv fn Interp.product(mut it: Interp) -> Val fails { Error } {
+    let v = it.unary()?
+    while it.is_op("*") || it.is_op("/") || it.is_op("//") || it.is_op("%") {
+        let op = it.toks[it.pos].text.clone()
+        it.pos += 1
+        let r = it.unary()?
+        if it.dry > 0 { continue }
+        let x = to_num(v, op)?
+        let y = to_num(r, op)?
+        if op != "*" && y == 0.0 { fail Error { msg: "division by zero" } }
+        v = .Num(match op {
+            "*" => x * y
+            "/" => x / y
+            "//" => std.f64.floor(x / y)
+            _ => x - y * std.f64.floor(x / y)
+        })
+    }
+    v
+}
+
+priv fn Interp.unary(mut it: Interp) -> Val fails { Error } {
+    let sign: f64 = 1.0
+    while it.is_op("-") || it.is_op("+") {
+        if it.is_op("-") { sign = 0.0 - sign }
+        it.pos += 1
+    }
+    let v = it.atom()?
+    while it.accept("[") {
+        let at = it.expr()?
+        it.expect("]")?
+        if it.dry > 0 { continue }
+        let i = to_num(at, "an index")?
+        let .List(xs) = v else { fail Error { msg: "only lists can be indexed" } }
+        if i < 0.0 || i >= xs.len().to_f64() || i != std.f64.floor(i) { fail Error { msg: "index $i is outside the list of ${xs.len()}" } }
+        v = xs[i.to_u64()].clone()
+    }
+    if sign < 0.0 && it.dry == 0 { return .Num(0.0 - to_num(v, "-")?) }
+    v
+}
+
+priv fn Interp.atom(mut it: Interp) -> Val fails { Error } {
+    it.steps += 1
+    if it.steps > MAX_STEPS { fail Error { msg: "the script does too much work; use smaller loops" } }
+    let t = it.toks[it.pos].clone()
+    if t.kind == .Num || t.kind == .Text {
+        it.pos += 1
+        return if t.kind == .Num { .Num(t.num) } else { .Str(t.text) }
+    }
+    if it.accept("[") { return it.list()? }
+    if it.accept("(") {
+        let items: Vec<Val> = []
+        let commas: u64 = 0
+        while !it.is_op(")") {
+            items.push(it.expr()?)
+            if !it.accept(",") { break }
+            commas += 1
+        }
+        it.expect(")")?
+        if commas == 0 && items.len() == 1 { return items[0].clone() }
+        return .List(items)
+    }
+    if t.kind != .Name { fail Error { msg: "unexpected '${t.text}'" } }
+    it.pos += 1
+    if it.is_op("(") {
+        let args = it.args()?
+        if it.dry > 0 { return .Num(0.0) }
+        if it.vars.get_cloned(t.text) is .Some(.Def(d)) { return it.run_def(t.text, d, args)? }
+        return call(t.text, args)?
+    }
+    if it.dry > 0 { return .Num(0.0) }
+    let local = it.locals.get_view(t.text)
+    let found = if local is .Some(_) { local } else { it.vars.get_view(t.text) }
+    if found is .Some(v) {
+        // Reading copies the value, so big values cost more. This also stops lists that keep doubling.
+        it.steps += weight(v)
+        if it.steps > MAX_STEPS { fail Error { msg: "the script does too much work; use smaller lists" } }
+        return v.to_owned()
+    }
+    match t.text {
+        "pi" => .Num(std.f64.PI)
+        "true" => .Num(1.0)
+        "false" => .Num(0.0)
+        // Lets `mirror(x)` and `radial(6, axis=z)` go without quotes.
+        "x" | "y" | "z" => .Str(t.text.clone())
+        _ => fail Error { msg: "'${t.text}' is not defined" }
+    }
+}
+
+priv fn weight(v: Val) -> u64 {
+    match v {
+        .List(xs) => {
+            let n: u64 = 1
+            for x in xs { n += weight(x) }
+            n
+        }
+        .Solid(m) => m.tris.len() / 100
+        _ => 0
+    }
+}
+
+/// The rest of `[a, b, c]` or `[expr for name in list]`.
+priv fn Interp.list(mut it: Interp) -> Val fails { Error } {
+    let out: Vec<Val> = []
+    if it.accept("]") { return .List(out) }
+    let body = it.pos
+    it.dry += 1
+    let _ = it.expr()?
+    it.dry -= 1
+    if it.is_word("for") {
+        it.pos += 1
+        let name = it.name()?
+        if !it.is_word("in") { fail Error { msg: "expected 'in' but found '${it.toks[it.pos].text}'" } }
+        it.pos += 1
+        let source = it.expr()?
+        it.expect("]")?
+        let end = it.pos
+        if it.dry > 0 { return .List(out) }
+        let .List(items) = source else { fail Error { msg: "'for' needs a list or range(...)" } }
+        let before = it.locals.get_cloned(name)
+        for x in items {
+            it.locals.insert(name.clone(), x.clone())
+            it.pos = body
+            out.push(it.expr()?)
+        }
+        it.pos = end
+        if before is .Some(v) { it.locals.insert(name, v.clone()) } else { let _ = it.locals.shift_remove(name) }
+        return .List(out)
+    }
+    it.pos = body
+    while !it.is_op("]") {
+        out.push(it.expr()?)
+        if out.len() > MAX_LIST { fail Error { msg: "a list can hold at most $MAX_LIST items" } }
+        if !it.accept(",") { break }
+    }
+    it.expect("]")?
+    .List(out)
+}
+
+// ---- Arguments ----
+
+priv struct Args { items: Vec<(str, Val)> }
+
+priv fn Interp.args(mut it: Interp) -> Args fails { Error } {
+    it.expect("(")?
+    let items: Vec<(str, Val)> = []
+    while !it.is_op(")") {
+        let named = it.toks[it.pos].kind == .Name && it.toks[it.pos + 1].kind == .Op && it.toks[it.pos + 1].text == "="
+        let name = if named { it.name()? } else { "" }
+        if named { it.expect("=")? }
+        let v = it.expr()?
+        items.push((name, v))
+        if !it.accept(",") { break }
+    }
+    it.expect(")")?
+    Args { items }
+}
+
+/// Arguments matched to the parameter names of one function.
+priv struct Bound { of: str, vals: Map<str, Val> }
+
+priv fn Args.bind(a: Args, of: str, params: [str]) -> Bound fails { Error } {
+    let vals: Map<str, Val> = Map.new()
+    for i in 0..a.items.len() {
+        let name = a.items[i].0.clone()
+        if name.is_empty() {
+            if i >= params.len() { fail Error { msg: "$of takes at most ${params.len()} values" } }
+            name = params[i].clone()
+        }
+        let known = false
+        for p in params {
+            if p == name { known = true }
+        }
+        if !known { fail Error { msg: "$of has no '$name'; it takes ${std.text.join([p.clone() for p in params], ", ")}" } }
+        if vals.contains(name) { fail Error { msg: "$of got '$name' twice" } }
+        vals.insert(name, a.items[i].1.clone())
+    }
+    Bound { of: of.clone(), vals }
+}
+
+priv fn to_num(v: Val, what: str) -> f64 fails { Error } {
+    let .Num(x) = v else { fail Error { msg: "$what needs a number" } }
+    if !std.f64.is_finite(x) || std.f64.abs(x) > 1.0e9 { fail Error { msg: "$what got a number that is too large" } }
+    x
+}
+
+priv fn to_point(v: Val, what: str) -> V3 fails { Error } {
+    let .List(xs) = v else { fail Error { msg: "$what needs a point like (x, y, z)" } }
+    if xs.len() != 3 { fail Error { msg: "$what needs 3 numbers, not ${xs.len()}" } }
+    v3(to_num(xs[0], what)?, to_num(xs[1], what)?, to_num(xs[2], what)?)
+}
+
+priv fn to_outline(v: Val, what: str) -> Vec<P2> fails { Error } {
+    let .List(xs) = v else { fail Error { msg: "$what needs a list of (x, y) points" } }
+    let out: Vec<P2> = []
+    for x in xs {
+        let .List(p) = x else { fail Error { msg: "$what needs a list of (x, y) points" } }
+        if p.len() != 2 { fail Error { msg: "$what needs points with 2 numbers, not ${p.len()}" } }
+        out.push(p2(to_num(p[0], what)?, to_num(p[1], what)?))
+    }
+    out
+}
+
+priv fn Bound.num(b: Bound, name: str) -> f64 fails { Error } {
+    let .Some(v) = b.vals.get_view(name) else { fail Error { msg: "${b.of} needs '$name'" } }
+    to_num(v, "${b.of} '$name'")?
+}
+priv fn Bound.num_or(b: Bound, name: str, d: f64) -> f64 fails { Error } { if b.vals.contains(name) { b.num(name)? } else { d } }
+priv fn Bound.size(b: Bound, name: str) -> f64 fails { Error } {
+    let x = b.num(name)?
+    if x < 1.0e-6 { fail Error { msg: "${b.of} '$name' must be positive" } }
+    x
+}
+priv fn Bound.count(b: Bound, name: str, d: u64, lo: u64, hi: u64) -> u64 fails { Error } {
+    let x = b.num_or(name, d.to_f64())?
+    if x != std.f64.floor(x) || x < lo.to_f64() || x > hi.to_f64() { fail Error { msg: "${b.of} '$name' must be a whole number from $lo to $hi" } }
+    x.to_u64()
+}
+priv fn Bound.text(b: Bound, name: str, d: str) -> str fails { Error } {
+    let .Some(v) = b.vals.get_view(name) else { return d.clone() }
+    let .Str(s) = v else { fail Error { msg: "${b.of} '$name' needs text" } }
+    s.clone()
+}
+
+/// The places named by `at=`: one point or a list of points.
+priv fn Bound.places(b: Bound) -> Vec<V3> fails { Error } {
+    let .Some(v) = b.vals.get_view("at") else { return [v3(0.0, 0.0, 0.0)] }
+    let what = "${b.of} 'at'"
+    let .List(xs) = v else { return [to_point(v, what)?] }
+    if xs.is_empty() { fail Error { msg: "$what is empty" } }
+    if xs[0] is .Num(_) { return [to_point(v, what)?] }
+    [to_point(x, what)? for x in xs]
+}
+
+// ---- Functions ----
+
+/// Solids at several places as one solid. Copies that stay apart are simply put side by side.
+priv fn spread(m: Mesh, spots: Vec<Xf>) -> Mesh fails { Error } {
+    if spots.len() > MAX_COPIES { fail Error { msg: "at most $MAX_COPIES copies at once" } }
+    if m.tris.len() * spots.len() > MAX_TRIS { fail Error { msg: "${spots.len()} copies would pass the limit of $MAX_TRIS triangles" } }
+    let out = Mesh {}
+    let taken: Vec<Bounds> = []
+    for x in spots { join(mut out, mut taken, m.transform(x)?)? }
+    out
+}
+
+/// Adds `next` to `out`, where `taken` lists the bounds of everything added so far.
+priv fn join(mut out: Mesh, mut taken: Vec<Bounds>, move next: Mesh) fails { Error } {
+    let box = Bounds.of(next.verts)
+    let pad = box.hi.sub(box.lo).len() * 1e-6
+    if taken.is_empty() {
+        out = next
+    } else if std.slice.any(taken, { t => t.overlaps(box, pad) }) {
+        out = boolean(out, next, .Add)?
+    } else { out.append(next) }
+    taken.push(box)
+}
+
+/// Several tools as one, so that a detailed part is worked on once instead of once per tool.
+priv fn joined(given: Vec<Mesh>) -> Mesh fails { Error } {
+    let out = Mesh {}
+    let taken: Vec<Bounds> = []
+    for t in given { join(mut out, mut taken, t.clone())? }
+    out
+}
+
+/// Applies the `at=` and `z0=` arguments that every shape accepts.
+priv fn Bound.place(b: Bound, m: Mesh) -> Mesh fails { Error } {
+    let lift = if b.vals.contains("z0") { b.num("z0")? - Bounds.of(m.verts).lo.z } else { 0.0 }
+    if lift == 0.0 && !b.vals.contains("at") { return m.clone() }
+    spread(m, [Xf.move_by(p.add(v3(0.0, 0.0, lift))) for p in b.places()?])?
+}
+
+/// The `path` of a tube or sweep.
+priv fn Bound.path(b: Bound) -> Vec<V3> fails { Error } {
+    let .List(ps) = b.vals.get_cloned("path") ?? .Num(0.0) else { fail Error { msg: "${b.of} needs a list of (x, y, z) points" } }
+    [to_point(p, b.of)? for p in ps]
+}
+
+/// `round=`: a radius, zero when absent.
+priv fn Bound.radius(b: Bound) -> f64 fails { Error } {
+    let r = b.num_or("round", 0.0)?
+    if r != 0.0 && r < 1.0e-6 { fail Error { msg: "${b.of} 'round' must be positive" } }
+    r
+}
+
+/// Turns a solid drawn in XY and rising along Z into the plane named by `plane=`.
+priv fn Bound.stand(b: Bound, m: Mesh) -> Mesh fails { Error } {
+    let zero = v3(0.0, 0.0, 0.0)
+    match b.text("plane", "xy")? {
+        "xy" => m.clone()
+        "xz" => m.transform(Xf { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(0.0, 1.0, 0.0), t: zero })?
+        "yz" => m.transform(Xf { x: v3(0.0, 1.0, 0.0), y: v3(0.0, 0.0, 1.0), z: v3(1.0, 0.0, 0.0), t: zero })?
+        _ => fail Error { msg: "${b.of} 'plane' must be \"xy\", \"xz\" or \"yz\"" }
+    }
+}
+
+priv fn call(name: str, a: Args) -> Val fails { Error } {
+    let solid = match name {
+        "box" => {
+            let b = a.bind(name, ["x", "y", "z", "at", "z0", "round"])?
+            b.place(box(b.size("x")?, b.size("y")?, b.size("z")?, b.radius()?)?)?
+        }
+        "cyl" => {
+            let b = a.bind(name, ["r", "h", "segs", "at", "z0", "round"])?
+            let r = b.size("r")?
+            let h = b.size("h")?
+            let segs = b.count("segs", 32, 3, 256)?
+            let round = b.radius()?
+            b.place(if round > 0.0 { rounded_cyl(r, h, segs, round)? } else { cone(r, r, h, segs)? })?
+        }
+        "cone" => {
+            let b = a.bind(name, ["r0", "r1", "h", "segs", "at", "z0"])?
+            let r0 = b.num("r0")?
+            let r1 = b.num("r1")?
+            if r0 < 0.0 || r1 < 0.0 || r0 + r1 < 1.0e-6 { fail Error { msg: "cone needs one positive radius and none below zero" } }
+            b.place(cone(r0, r1, b.size("h")?, b.count("segs", 32, 3, 256)?)?)?
+        }
+        "sphere" => {
+            let b = a.bind(name, ["r", "segs", "rings", "at", "z0"])?
+            let segs = b.count("segs", 32, 3, 256)?
+            b.place(sphere(b.size("r")?, segs, b.count("rings", std.num.max(segs / 2, 12), 3, 128)?)?)?
+        }
+        "extrude" | "extrude2d" => {
+            let b = a.bind(name, ["outline", "z0", "z1", "holes", "plane", "round"])?
+            let outline = to_outline(b.vals.get_cloned("outline") ?? .Num(0.0), name)?
+            let holes: Vec<Vec<P2>> = []
+            if b.vals.get_view("holes") is .Some(v) {
+                let .List(hs) = v else { fail Error { msg: "$name 'holes' needs a list of outlines" } }
+                for h in hs { holes.push(to_outline(h, name)?) }
+            }
+            let m = extrude(outline, holes, b.num("z0")?, b.num("z1")?, b.radius()?)?
+            b.stand(m)?
+        }
+        "loft" => {
+            let b = a.bind(name, ["sections", "steps", "plane"])?
+            let .List(given) = b.vals.get_cloned("sections") ?? .Num(0.0) else { fail Error { msg: "loft needs a list of (position, outline)" } }
+            let sections: Vec<(f64, Vec<P2>)> = []
+            for s in given {
+                let .List(pair) = s else { fail Error { msg: "loft needs a list of (position, outline)" } }
+                if pair.len() != 2 { fail Error { msg: "a loft section is (position, outline)" } }
+                sections.push((to_num(pair[0], "a loft position")?, to_outline(pair[1], name)?))
+            }
+            b.stand(loft(sections, b.count("steps", 8, 1, 64)?)?)?
+        }
+        "tube" => {
+            let b = a.bind(name, ["path", "r", "segs", "steps"])?
+            tube(b.path()?, b.size("r")?, b.count("segs", 24, 3, 256)?, b.count("steps", 1, 1, 64)?)?
+        }
+        "sweep" => {
+            let b = a.bind(name, ["outline", "path", "steps"])?
+            let outline = to_outline(b.vals.get_cloned("outline") ?? .Num(0.0), name)?
+            sweep(outline, b.path()?, b.count("steps", 1, 1, 64)?)?
+        }
+        "thread" => {
+            let b = a.bind(name, ["r", "pitch", "length", "segs", "at", "z0"])?
+            b.place(thread(b.size("r")?, b.size("pitch")?, b.size("length")?, b.count("segs", 48, 12, 256)?)?)?
+        }
+        "text" => {
+            let b = a.bind(name, ["text", "size", "z0", "z1", "plane"])?
+            b.stand(lettering(b.text("text", "")?, b.size("size")?, b.num("z0")?, b.num("z1")?)?)?
+        }
+        "revolve" => {
+            let b = a.bind(name, ["profile", "segs", "at", "z0"])?
+            let p = to_outline(b.vals.get_cloned("profile") ?? .Num(0.0), name)?
+            if p.len() < 2 { fail Error { msg: "revolve needs at least 2 points" } }
+            let last = p[p.len() - 1]
+            if last.x == p[0].x && last.y == p[0].y {
+                p.truncate(p.len() - 1)
+            } else {
+                // An open profile is closed along the axis.
+                if last.x != 0.0 { p.push(p2(0.0, last.y)) }
+                if p[0].x != 0.0 { p.push(p2(0.0, p[0].y)) }
+            }
+            b.place(revolve(p, b.count("segs", 32, 3, 256)?)?)?
+        }
+        _ => return number_fn(name, a)?
+    }
+    solid.require_solid(name)?
+    .Solid(solid)
+}
+
+priv fn only(name: str, a: Args) -> f64 fails { Error } {
+    a.bind(name, ["value"])?.num("value")?
+}
+
+priv fn number_fn(name: str, a: Args) -> Val fails { Error } {
+    match name {
+        // A rounded outline for extrude and loft; a higher power is closer to a rectangle.
+        "oval" => {
+            let b = a.bind(name, ["w", "h", "x", "y", "power", "segs"])?
+            let w = b.size("w")?
+            let h = b.size("h")?
+            let power = b.num_or("power", 2.0)?
+            if power < 1.0 || power > 20.0 { fail Error { msg: "oval 'power' must be from 1 to 20" } }
+            let segs = b.count("segs", 48, 8, 256)?
+            let cx = b.num_or("x", 0.0)?
+            let cy = b.num_or("y", 0.0)?
+            let out: Vec<Val> = []
+            for i in 0..segs {
+                let (s, c) = sin_cos_deg(360.0 * i.to_f64() / segs.to_f64())
+                // Scaling each direction out to the curve keeps the points evenly spread.
+                let k = std.f64.pow(std.f64.pow(std.f64.abs(c), power) + std.f64.pow(std.f64.abs(s), power), -1.0 / power)
+                out.push(.List([.Num(cx + w * 0.5 * c * k), .Num(cy + h * 0.5 * s * k)]))
+            }
+            .List(out)
+        }
+        "sin" => .Num(std.f64.sin(only(name, a)?))
+        "cos" => .Num(std.f64.cos(only(name, a)?))
+        "tan" => .Num(std.f64.tan(only(name, a)?))
+        "abs" => .Num(std.f64.abs(only(name, a)?))
+        "floor" => .Num(std.f64.floor(only(name, a)?))
+        "sqrt" => {
+            let x = only(name, a)?
+            if x < 0.0 { fail Error { msg: "sqrt of a negative number" } }
+            .Num(std.f64.sqrt(x))
+        }
+        "min" | "max" => {
+            if a.items.is_empty() { fail Error { msg: "$name needs numbers" } }
+            let best = to_num(a.items[0].1, name)?
+            for v in a.items {
+                let x = to_num(v.1, name)?
+                best = if name == "min" { std.f64.min(best, x) } else { std.f64.max(best, x) }
+            }
+            .Num(best)
+        }
+        "range" => {
+            let n = a.items.len()
+            if n < 1 || n > 2 { fail Error { msg: "use range(count) or range(start, stop)" } }
+            let from = if n == 2 { to_num(a.items[0].1, name)? } else { 0.0 }
+            let to = to_num(a.items[n - 1].1, name)?
+            if to - from > MAX_LIST.to_f64() { fail Error { msg: "a list can hold at most $MAX_LIST items" } }
+            let out: Vec<Val> = []
+            while from < to {
+                out.push(.Num(from))
+                from += 1.0
+            }
+            .List(out)
+        }
+        "add" | "union" | "cut" | "intersect" | "move" | "rot" | "scale" | "mirror" | "array" | "radial" | "mat" | "paint" | "shell" | "bevel" => {
+            fail Error { msg: "write '$name' after a solid, like: part | $name(...)" }
+        }
+        _ => fail Error { msg: "there is no function '$name'" }
+    }
+}
+
+/// The solids given to `add`, `cut` or `intersect`, each placed at every `at=` point.
+priv fn tools(op: str, a: Args) -> Vec<Mesh> fails { Error } {
+    let given: Vec<Mesh> = []
+    let rest: Vec<(str, Val)> = []
+    for x in a.items {
+        if x.0.is_empty() && x.1 is .Solid(m) {
+            given.push(m.clone())
+        } else if x.0.is_empty() && x.1 is .List(xs) {
+            for v in xs {
+                let .Solid(m) = v else { fail Error { msg: "$op needs solids" } }
+                given.push(m.clone())
+            }
+        } else if x.0.is_empty() {
+            fail Error { msg: "$op needs solids" }
+        } else { rest.push((x.0.clone(), x.1.clone())) }
+    }
+    if given.is_empty() { fail Error { msg: "$op needs a solid" } }
+    let b = Args { items: rest }.bind(op, ["at"])?
+    if !b.vals.contains("at") { return given }
+    let spots = [Xf.move_by(p) for p in b.places()?]
+    [spread(m, spots)? for m in given]
+}
+
+priv fn pipe_op(op: str, m: Mesh, a: Args) -> Mesh fails { Error } {
+    match op {
+        "add" | "union" | "cut" | "intersect" => {
+            let kind = if op == "cut" { Op.Cut } else if op == "intersect" { Op.Intersect } else { Op.Add }
+            let given = tools(op, a)?
+            // A tool without a material must not pick one up from another tool.
+            let bare = std.slice.all(given, { t => t.mats.len() == 1 && t.mats[0].name.is_empty() })
+            let named = std.slice.all(given, { t => !std.slice.any(t.mats, { x => x.name.is_empty() }) })
+            if kind != .Intersect && given.len() > 1 && (bare || named) {
+                // Tools that cannot be joined with each other may still work one at a time.
+                let once: Option<Mesh> = try { .Some(boolean(m, joined(given)?, kind)?) } catch { Error { .. } => .None }
+                if once is .Some(done) { return done.clone() }
+            }
+            let out = m.clone()
+            for t in given { out = boolean(out, t, kind)? }
+            out
+        }
+        "paint" => {
+            let out = m.clone()
+            for t in tools(op, a)? {
+                if t.mats.len() != 1 || t.mats[0].name.is_empty() { fail Error { msg: "paint needs a tool with one material, like paint(box(1, 1, 1) | mat(\"white\"))" } }
+                out = boolean(out, t, .Paint)?
+            }
+            out
+        }
+        "bevel" => {
+            let b = a.bind(op, ["r", "steps"])?
+            bevel(m, b.size("r")?, b.count("steps", 1, 1, 8)?)?
+        }
+        "shell" => {
+            let b = a.bind(op, ["t", "open"])?
+            let open: Option<V3> = if b.vals.contains("open") { .Some(axis_at(b, "open", "")?) } else { .None }
+            shell(m, b.size("t")?, open)?
+        }
+        "move" => {
+            let b = a.bind(op, ["x", "y", "z"])?
+            m.transform(Xf.move_by(v3(b.num_or("x", 0.0)?, b.num_or("y", 0.0)?, b.num_or("z", 0.0)?)))?
+        }
+        "rot" => {
+            let b = a.bind(op, ["x", "y", "z"])?
+            m.transform(Xf.rotate(b.num_or("x", 0.0)?, b.num_or("y", 0.0)?, b.num_or("z", 0.0)?))?
+        }
+        "scale" => {
+            let b = a.bind(op, ["x", "y", "z"])?
+            let x = b.num("x")?
+            // scale(2) grows evenly; scale(2, 1, 1) stretches.
+            let d = if b.vals.contains("y") || b.vals.contains("z") { 1.0 } else { x }
+            m.transform(Xf.scale_by(v3(x, b.num_or("y", d)?, b.num_or("z", d)?)))?
+        }
+        "mirror" => {
+            let b = a.bind(op, ["axis", "union"])?
+            let s = axis_of(b, "")?.mul(-2.0).add(v3(1.0, 1.0, 1.0))
+            let other = m.transform(Xf.scale_by(s))?
+            if b.num_or("union", 1.0)? == 0.0 { other } else { boolean(m, other, .Add)? }
+        }
+        "array" => {
+            let b = a.bind(op, ["n", "step"])?
+            let step = to_point(b.vals.get_cloned("step") ?? .Num(0.0), "array 'step'")?
+            spread(m, [Xf.move_by(step.mul(i.to_f64())) for i in 0..b.count("n", 0, 1, MAX_COPIES)?])?
+        }
+        "radial" => {
+            let b = a.bind(op, ["n", "r", "axis"])?
+            let n = b.count("n", 0, 1, MAX_COPIES)?
+            let axis = axis_of(b, "z")?
+            let r = b.num_or("r", 0.0)?
+            // Copies start on X, or on Y when turning around X.
+            let out = if axis.x == 1.0 { v3(0.0, r, 0.0) } else { v3(r, 0.0, 0.0) }
+            let spots: Vec<Xf> = []
+            for i in 0..n {
+                let turn = axis.mul(360.0 * i.to_f64() / n.to_f64())
+                spots.push(Xf.rotate(turn.x, turn.y, turn.z))
+            }
+            spread(m.transform(Xf.move_by(out))?, spots)?
+        }
+        "mat" => {
+            let b = a.bind(op, ["name", "color", "metallic", "roughness", "coat", "glass", "glow", "pattern", "pattern_size"])?
+            let d = Material {}
+            let c = v3(d.r, d.g, d.b)
+            if b.vals.get_view("color") is .Some(v) { c = to_point(v, "mat 'color'")? }
+            let metallic = b.num_or("metallic", d.metallic)?
+            let roughness = b.num_or("roughness", d.roughness)?
+            let coat = b.num_or("coat", d.coat)?
+            let glass = b.num_or("glass", d.glass)?
+            for x in [c.x, c.y, c.z, metallic, roughness, coat, glass] {
+                if x < 0.0 || x > 1.0 { fail Error { msg: "mat values must be between 0 and 1" } }
+            }
+            let glow = b.num_or("glow", d.glow)?
+            if glow < 0.0 || glow > 100.0 { fail Error { msg: "mat 'glow' must be from 0 to 100" } }
+            let pattern = b.text("pattern", "")?
+            if !pattern.is_empty() && !std.slice.any(PATTERNS, { p => p == pattern }) { fail Error { msg: "mat 'pattern' must be one of ${std.text.join([p.clone() for p in PATTERNS], ", ")}" } }
+            let pattern_size = if b.vals.contains("pattern_size") { b.size("pattern_size")? } else { d.pattern_size }
+            let name = b.text("name", "")?
+            if name.is_empty() { fail Error { msg: "mat needs a name, like mat(\"steel\")" } }
+            let faces = [Face { n: f.n, d: f.d, mat: 0 } for f in m.faces]
+            Mesh { verts: m.verts.clone(), tris: m.tris.clone(), faces, mats: [Material { name, r: c.x, g: c.y, b: c.z, metallic, roughness, coat, glass, glow, pattern, pattern_size }] }
+        }
+        _ => fail Error { msg: "there is no operation '| $op(...)'" }
+    }
+}
+
+priv fn axis_of(b: Bound, d: str) -> V3 fails { Error } { axis_at(b, "axis", d)? }
+
+priv fn axis_at(b: Bound, name: str, d: str) -> V3 fails { Error } {
+    match b.text(name, d)? {
+        "x" => v3(1.0, 0.0, 0.0)
+        "y" => v3(0.0, 1.0, 0.0)
+        "z" => v3(0.0, 0.0, 1.0)
+        _ => fail Error { msg: "${b.of} '$name' must be x, y or z" }
+    }
+}

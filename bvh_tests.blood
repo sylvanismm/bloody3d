@@ -1,0 +1,35 @@
+namespace bloody3d
+
+test "the hierarchy finds the same hits as testing every triangle" (seed: u64) {
+    let tris: Vec<Patch> = []
+    for m in [sphere(1.0, 24, 12)?, box(1.0, 3.0, 0.5, 0.0)?.transform(Xf.move_by(v3(1.0, 0.0, 0.3)))?] {
+        for t in m.tris {
+            let (a, b, c) = m.corners(t)
+            tris.push(Patch { a: F3.of(a), b: F3.of(b), c: F3.of(c), id: tris.len().to_u32() })
+        }
+    }
+    let flat = [Bvh.build([t]) for t in tris]
+    let tree = Bvh.build(tris.clone())
+    let rng = Rng.new(seed, 1)
+    let hits: u64 = 0
+    for _ in 0..200 {
+        let o = v3(rng.next() * 6.0 - 3.0, rng.next() * 6.0 - 3.0, rng.next() * 6.0 - 3.0)
+        let d = v3(rng.next() - 0.5, rng.next() - 0.5, rng.next() - 0.5).sub(o.mul(0.2)).unit()
+        let want = 1.0e9
+        for f in flat { want = std.f64.min(want, f.trace(o, d, 1.0e9, false).t) }
+        let got = tree.trace(o, d, 1.0e9, false)
+        assert got.t == want
+        assert (tree.trace(o, d, 1.0e9, true).id == MISS) == (got.id == MISS)
+        if got.id != MISS { hits += 1 }
+    }
+    assert hits > 20
+}
+
+test "packed normals stay close to the original" (seed: u64) {
+    let rng = Rng.new(seed, 2)
+    for _ in 0..500 {
+        let n = v3(rng.next() - 0.5, rng.next() - 0.5, rng.next() - 0.5).unit()
+        assert unpack_normal(pack_normal(n)).sub(n).len() < 7e-5
+    }
+    for n in [v3(0.0, 0.0, 1.0), v3(0.0, 0.0, -1.0), v3(-1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0)] { assert unpack_normal(pack_normal(n)).sub(n).len() < 1e-9 }
+}

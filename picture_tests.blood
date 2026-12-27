@@ -1,0 +1,32 @@
+namespace bloody3d
+
+test "PNG rows decode to exactly the pixels drawn, with every kind of filter" {
+    // Noise, smooth ramps and flat runs, so that rows pick different filters.
+    let w: u64 = 37
+    let h: u64 = 29
+    let r = Rows.new(w, h)
+    let seed: u64 = 12345
+    let want: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            for k in 0u64..3 {
+                seed = (seed * 1103515245 + 12345) % 2147483648
+                let v = match y % 4 {
+                    0 => (seed >> 23).to_u8()
+                    1 => ((x * 7 + k * 40) % 256).to_u8()
+                    2 => ((y * 9 + x * 3 + k) % 256).to_u8()
+                    _ => 200u8
+                }
+                r.bytes[y * r.stride() + pixel_at(x) + k] = v
+                want.push(v)
+            }
+        }
+    }
+    let png = Rows.png(move r)
+    let img = image.decode(png, image.Caps { max_pixels: 10_000, max_chunks: 100 })?
+    assert img.w.to_u64() == w && img.h.to_u64() == h
+    for i in 0..w * h {
+        for k in 0u64..3 { assert img.pixels[i * 4 + k] == want[i * 3 + k] }
+        assert img.pixels[i * 4 + 3] == 255
+    }
+}

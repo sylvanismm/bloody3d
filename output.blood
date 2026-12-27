@@ -1,0 +1,87 @@
+/// Facts and files shared by the command line and the MCP server.
+namespace bloody3d
+
+priv fn push_num(mut s: str, x: f64) { std.text.push_f64_trimmed(mut s, if std.f64.abs(x) < 5.0e-7 { 0.0 } else { x }, 6) }
+
+priv fn push_point(mut s: str, p: V3) {
+    s.push("[")
+    push_num(mut s, p.x)
+    s.push(",")
+    push_num(mut s, p.y)
+    s.push(",")
+    push_num(mut s, p.z)
+    s.push("]")
+}
+
+/// One JSON line per part.
+pub fn describe(parts: Vec<Part>) -> str {
+    let s = ""
+    for p in parts {
+        let f = p.mesh.facts()
+        let solid = f.open_edges == 0 && f.shared_edges == 0 && f.volume > 0.0
+        s.push("{\"part\":${std.json.encode(p.name)},\"watertight\":$solid,\"size\":")
+        push_point(mut s, f.hi.sub(f.lo))
+        s.push(",\"min\":")
+        push_point(mut s, f.lo)
+        s.push(",\"max\":")
+        push_point(mut s, f.hi)
+        s.push(",\"volume\":")
+        push_num(mut s, f.volume)
+        s.push(",\"area\":")
+        push_num(mut s, f.area)
+        s.push(",\"triangles\":${f.tris},\"materials\":${std.json.encode([m.name.clone() for m in p.mesh.mats if !m.name.is_empty()])}}\n")
+    }
+    s
+}
+
+/// How to draw a PNG. `samples` 0 is the quick square preview; more is a path-traced 3:2 picture.
+/// `focus` names the part to look at; the others stay in the picture.
+pub struct Shot { pub view: View = .Quad, pub size: u64 = 1024, pub samples: u64 = 0, pub focus: str = "" }
+
+/// The range of `parts` that the camera frames: the one named `focus`, or all when it is empty.
+pub fn framed(parts: Vec<Part>, focus: str) -> (u64, u64) fails { Error } {
+    if focus.is_empty() { return (0, parts.len()) }
+    for i in 0..parts.len() {
+        if parts[i].name == focus { return (i, i + 1) }
+    }
+    fail Error { msg: "there is no part '$focus' to focus on; the parts are ${std.text.join([p.name.clone() for p in parts], ", ")}" }
+}
+
+/// Fails as `encode_as` would for a bad name or setting, without making the file. Checking every
+/// file first lets them be made one at a time, so only one is in memory, and still a mistake leaves
+/// no half-finished set.
+pub fn check_out(path: str, parts: Vec<Part>, shot: Shot) fails { Error } {
+    if parts.is_empty() { fail Error { msg: "there are no parts to export; give a solid a name without a leading _" } }
+    if path.ends_with(".glb") || path.ends_with(".stl") || path.ends_with(".html") { return }
+    if !path.ends_with(".png") { fail Error { msg: "'$path' must end in .glb, .stl, .html or .png" } }
+    let _ = framed(parts, shot.focus)?
+    if shot.samples == 0 {
+        if shot.size < 64 || shot.size > 2048 { fail Error { msg: "image size must be 64 to 2048" } }
+    } else {
+        if shot.size < 96 || shot.size > 4096 { fail Error { msg: "image sides must be 64 to 4096" } }
+        if shot.samples > 4096 { fail Error { msg: "samples must be 1 to 4096" } }
+    }
+}
+
+/// Encodes the scene in the format that the file name asks for.
+pub fn encode_as(path: str, parts: Vec<Part>, shot: Shot) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    check_out(path, parts, shot)?
+    if path.ends_with(".glb") { return write_glb(parts) }
+    if path.ends_with(".stl") { return write_stl(parts) }
+    if path.ends_with(".html") { return std.bytes.of_str(viewer_html(parts)) }
+    if path.ends_with(".png") {
+        if shot.samples == 0 { return render_png(parts, shot.view, shot.size, shot.focus)? }
+        return render_final(parts, shot.view, shot.size, shot.size * 2 / 3, shot.samples, shot.focus)?
+    }
+    fail Error { msg: "'$path' must end in .glb, .stl, .html or .png" }
+}
+
+/// Makes and saves each file in turn, after checking them all.
+pub fn save_all(paths: Vec<str>, parts: Vec<Part>, shot: Shot, script: str = "") needs { std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    for p in paths { if !p.ends_with(".b3d") { check_out(p, parts, shot)? } }
+    for p in paths { save(p, if p.ends_with(".b3d") { std.bytes.of_str(script) } else { encode_as(p, parts, shot)? })? }
+}
+
+pub fn save(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { Error } {
+    std.sys.Fs.write_atomic(path, bytes) catch { std.sys.IoError { .. } => fail Error { msg: "could not write '$path'; check that its folder exists" } }
+}

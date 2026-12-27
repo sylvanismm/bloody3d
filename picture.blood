@@ -1,0 +1,97 @@
+/// Pictures written as PNG files without a second copy: renderers draw straight into PNG rows,
+/// which are filtered where they lie and then compressed.
+namespace bloody3d
+
+/// A picture as PNG rows: each row is a filter byte, then red, green and blue for every pixel.
+pub struct Rows { pub w: u64, pub h: u64, pub bytes: Vec<u8> }
+
+/// A white picture.
+pub fn Rows.new(w: u64, h: u64) -> Rows {
+    let r = Rows { w, h, bytes: Vec.filled(h * (1 + 3 * w), 255u8) }
+    for y in 0..h { r.bytes[y * r.stride()] = 0 }
+    r
+}
+
+pub fn Rows.stride(r: Rows) -> u64 { 1 + 3 * r.w }
+
+/// Where pixel `x` of a row starts, counted from the start of that row.
+@inline
+pub fn pixel_at(x: u64) -> u64 { 1 + 3 * x }
+
+priv fn paeth(a: i64, b: i64, c: i64) -> i64 {
+    let p = a + b - c
+    let pa = std.i64.abs(p - a)
+    let pb = std.i64.abs(p - b)
+    let pc = std.i64.abs(p - c)
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+/// Filter `f`'s guess for byte `i` of a row from its left, upper and upper-left neighbors.
+@inline
+priv fn guess(f: u64, a: i64, b: i64, c: i64) -> i64 {
+    match f {
+        1 => a
+        2 => b
+        3 => (a + b) / 2
+        4 => paeth(a, b, c)
+        _ => 0
+    }
+}
+
+/// The PNG file. Each row takes the filter that leaves the smallest differences, the usual way to
+/// help the compressor. Rows are filtered from the bottom up and each from right to left, so every
+/// byte still sees its neighbors as they were.
+pub fn Rows.png(move r: Rows) -> Vec<u8> {
+    let s = r.stride()
+    let y = r.h
+    while y > 0 {
+        y -= 1
+        let row = y * s
+        let up = if y > 0 { row - s } else { 0 }
+        let best: u64 = 0
+        let least: i64 = 0
+        for f in 0u64..5 {
+            let sum: i64 = 0
+            for i in 1..s {
+                let a = if i > 3 { r.bytes[row + i - 3].to_i64() } else { 0 }
+                let b = if y > 0 { r.bytes[up + i].to_i64() } else { 0 }
+                let c = if y > 0 && i > 3 { r.bytes[up + i - 3].to_i64() } else { 0 }
+                let d = (r.bytes[row + i].to_i64() - guess(f, a, b, c)) & 255
+                sum += if d < 128 { d } else { 256 - d }
+            }
+            if f == 0 || sum < least {
+                best = f
+                least = sum
+            }
+        }
+        let i = s
+        while i > 1 {
+            i -= 1
+            let a = if i > 3 { r.bytes[row + i - 3].to_i64() } else { 0 }
+            let b = if y > 0 { r.bytes[up + i].to_i64() } else { 0 }
+            let c = if y > 0 && i > 3 { r.bytes[up + i - 3].to_i64() } else { 0 }
+            r.bytes[row + i] = ((r.bytes[row + i].to_i64() - guess(best, a, b, c)) & 255).to_u8()
+        }
+        r.bytes[row] = best.to_u8()
+    }
+    let data = std.compress.deflate.deflate_zlib(r.bytes)
+    r.bytes = []
+    let out: Vec<u8> = Vec.with_capacity_u8(data.len() + 64)
+    out.push_bytes(b"\x89PNG\r\n\x1a\n")
+    let head: Vec<u8> = []
+    for v in [r.w, r.h] { for k in [24u64, 16, 8, 0] { head.push((v >> k).to_u8()) } }
+    for b in [8u8, 2, 0, 0, 0] { head.push(b) }
+    chunk(mut out, b"IHDR", head)
+    chunk(mut out, b"IDAT", data)
+    chunk(mut out, b"IEND", [])
+    out
+}
+
+priv fn chunk(mut out: Vec<u8>, kind: [u8], data: [u8]) {
+    for k in [24u64, 16, 8, 0] { out.push((data.len() >> k).to_u8()) }
+    let start = out.len()
+    out.push_bytes(kind)
+    out.push_bytes(data)
+    let crc = std.hash.crc32(out[start..out.len()]).to_u64()
+    for k in [24u64, 16, 8, 0] { out.push((crc >> k).to_u8()) }
+}

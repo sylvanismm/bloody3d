@@ -1,0 +1,186 @@
+/// An interactive 3D page of the scene: saved as one file, or served with live reload.
+namespace bloody3d
+
+/// A unit normal folded onto a square, 16 bits for each side.
+priv fn fold_normal(n: V3) -> (i16, i16) {
+    let k = 1.0 / (std.f64.abs(n.x) + std.f64.abs(n.y) + std.f64.abs(n.z))
+    let x = n.x * k
+    let y = n.y * k
+    if n.z < 0.0 {
+        let fx = (1.0 - std.f64.abs(y)) * (if x < 0.0 { -1.0 } else { 1.0 })
+        y = (1.0 - std.f64.abs(x)) * (if y < 0.0 { -1.0 } else { 1.0 })
+        x = fx
+    }
+    (std.f64.round(x * 32767.0).to_i16(), std.f64.round(y * 32767.0).to_i16())
+}
+
+priv fn point_json(p: V3) -> str { "[${p.x},${p.y},${p.z}]" }
+
+/// The model as the page reads it: a length, a JSON header, then for each part 12-byte vertices
+/// (16-bit position within the part's bounds, 2 spare bytes, folded normal) and 16 or 32-bit indices.
+pub fn viewer_model(parts: Vec<Part>) -> Vec<u8> {
+    let data = std.bytes.Bytes.new()
+    let mats: Vec<Material> = []
+    let heads: Vec<str> = []
+    for p in parts {
+        let m = p.mesh.clone()
+        let f = m.facts()
+        let size = f.hi.sub(f.lo)
+        let normals = m.corner_normals()
+        let seen: Map<u64, u32> = Map.with_capacity(m.verts.len() * 2)
+        let index: Vec<u32> = Vec.with_capacity(m.tris.len() * 3)
+        let groups: Vec<str> = []
+        for mi in 0..m.mats.len() {
+            let first = index.len()
+            for ti in 0..m.tris.len() {
+                let t = m.tris[ti]
+                if m.faces[t.face.to_u64()].mat.to_u64() != mi { continue }
+                let ids = [t.a, t.b, t.c]
+                for k in 0..3 {
+                    let (nx, ny) = fold_normal(normals[ti * 3 + k])
+                    let key = (ids[k].to_u64() << 32) | ((nx.to_i64() + 32768).to_u64() << 16) | (ny.to_i64() + 32768).to_u64()
+                    if seen.get_cloned(key) is .Some(at) {
+                        index.push(at)
+                        continue
+                    }
+                    let at = seen.len().to_u32()
+                    seen.insert(key, at)
+                    index.push(at)
+                    let q = m.verts[ids[k].to_u64()].sub(f.lo)
+                    for x in [q.x / size.x, q.y / size.y, q.z / size.z] { data.push_u16_le(std.f64.round(std.f64.clamp(x, 0.0, 1.0) * 65535.0).to_u16()) }
+                    data.push_u16_le(0)
+                    data.push_u16_le((nx.to_i64() & 0xffff).to_u16())
+                    data.push_u16_le((ny.to_i64() & 0xffff).to_u16())
+                }
+            }
+            if index.len() > first { groups.push("{\"mat\":${material_index(mut mats, m.mats[mi])},\"first\":$first,\"count\":${index.len() - first}}") }
+        }
+        let wide = seen.len() > 65536
+        for i in index { if wide { data.push_u32_le(i) } else { data.push_u16_le(i.to_u16()) } }
+        while data.len() % 4 != 0 { data.push_byte(0) }
+        heads.push("{\"name\":${std.json.encode(p.name)},\"tris\":${f.tris},\"verts\":${seen.len()},\"volume\":${f.volume},\"lo\":${point_json(f.lo)},\"hi\":${point_json(f.hi)},\"groups\":[${std.text.join(groups, ",")}]}")
+    }
+    let looks = ["{\"name\":${std.json.encode(m.name)},\"color\":[${m.r},${m.g},${m.b}],\"metallic\":${m.metallic},\"roughness\":${m.roughness},\"coat\":${m.coat},\"glass\":${m.glass},\"glow\":${m.glow},\"pattern\":${std.json.encode(m.pattern)},\"pattern_size\":${m.pattern_size}}" for m in mats]
+    let head = "{\"parts\":[${std.text.join(heads, ",")}],\"mats\":[${std.text.join(looks, ",")}]}"
+    while head.len() % 4 != 0 { head.push(" ") }
+    let out = std.bytes.Bytes.with_capacity(4 + head.len() + data.len())
+    out.push_u32_le(head.len().to_u32())
+    out.push_str(head)
+    out.push_bytes(data.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// One HTML file that shows the parts in 3D and needs nothing else.
+pub fn viewer_html(parts: Vec<Part>) -> str {
+    VIEWER_PAGE.replace("@MODEL@", "<script id=\"model\" type=\"application/octet-stream\">${std.enc.base64_str(viewer_model(parts), .Standard)}</script>")
+}
+
+// ---- Live server ----
+
+/// The script being watched, its last good model and what is wrong with it now.
+pub struct Live { path: str, code: Option<str> = .None, pub version: u64 = 0, pub error: str = "", pub parts: Vec<Part> = [], model: Vec<u8> = [] }
+
+pub fn Live.new(path: str) -> Live { Live { path: path.clone() } }
+
+/// Runs the script again if the file changed. A script that fails keeps the last good model.
+pub fn Live.refresh(mut live: Live) needs { std.sys.Fs } {
+    try {
+        let code = std.sys.Fs.read_text(live.path)?
+        if live.code is .Some(old) { if old == code { return } }
+        live.code = .Some(code.clone())
+        let scene = Scene.new()
+        scene.eval(code)?
+        let parts = Scene.into_parts(move scene)
+        if parts.is_empty() { fail Error { msg: "the script has no parts; give a solid a name without a leading _" } }
+        live.parts = parts
+        live.model = []
+        live.version += 1
+        live.error = ""
+    } catch {
+        Error { msg } => live.error = msg
+        std.sys.IoError { .. } => {
+            live.code = .None
+            live.error = "could not read '${live.path}'"
+        }
+        std.Malformed { .. } => {
+            live.code = .None
+            live.error = "'${live.path}' is not UTF-8 text"
+        }
+    }
+}
+
+priv fn reply(status: str, kind: str, body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(body.len + 400)
+    out.push_str("HTTP/1.1 $status\r\nContent-Type: $kind\r\nContent-Length: ${body.len}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nCross-Origin-Resource-Policy: same-origin\r\nReferrer-Policy: no-referrer\r\n\r\n")
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Answers one request. Only this computer's own names are served: another website whose name was
+/// pointed at 127.0.0.1 still sends its own name as Host, and gets nothing.
+pub fn Live.answer(mut live: Live, request: str, port: u16) -> Vec<u8> needs { std.sys.Fs } {
+    let lines = request.split("\r\n")
+    let first = lines[0].split(" ")
+    let hosts: Vec<str> = []
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { break }
+        let line = std.text.ascii_lower_str(lines[i])
+        if line.starts_with("host:") { hosts.push(line[5..].trim().clone()) }
+    }
+    if hosts.len() != 1 || (hosts[0] != "127.0.0.1:$port" && hosts[0] != "localhost:$port") { return reply("403 Forbidden", "text/plain", "unknown host\n") }
+    if first.len() != 3 || first[0] != "GET" { return reply("405 Method Not Allowed", "text/plain", "only GET works here\n") }
+    match first[1] {
+        "/" => reply("200 OK", "text/html; charset=utf-8", VIEWER_PAGE.replace("@MODEL@", ""))
+        "/state" => {
+            live.refresh()
+            reply("200 OK", "application/json", "{\"version\":${live.version},\"error\":${std.json.encode(live.error)}}")
+        }
+        "/model" => {
+            if live.version == 0 { return reply("404 Not Found", "text/plain", "no model yet\n") }
+            if live.model.is_empty() { live.model = viewer_model(live.parts) }
+            reply("200 OK", "application/octet-stream", live.model)
+        }
+        _ => reply("404 Not Found", "text/plain", "not found\n")
+    }
+}
+
+const MAX_REQUEST: u64 = 16_384
+/// Browsers open spare connections and send nothing on them; those are dropped after this long.
+const QUIET_NS: u64 = 300_000_000
+
+/// The request's head, or nothing if it is too long or stops coming.
+priv fn read_request(fd: std.os.Fd) -> Option<str> needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller) ?? ()
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 0 }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    while got.len() < MAX_REQUEST {
+        if std.sys.Poll.wait(mut poller, mut events, .Some(QUIET_NS))? == 0 { return .None }
+        if std.sys.Net.recv_upto(fd, mut got, MAX_REQUEST - got.len())? == 0 { return .None }
+        let text = std.text.from_utf8_lossy(got.view_of())
+        if text.contains("\r\n\r\n") { return .Some(text) }
+    }
+    .None
+}
+
+/// Serves the viewer on this computer until the program is stopped.
+/// shortcut: one request at a time, so a reader that stalls mid-answer blocks the rest; use tasks if several people watch.
+pub fn view(path: str, port: u16) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { Error, std.sys.IoError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail Error { msg: "could not read '$path'" } }
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) catch {
+        _ => fail Error { msg: "port $port is not free; pick another with --port, or leave it out" }
+    }
+    defer std.sys.Net.close_quiet(move listener)
+    let bound = std.sys.Net.local_port(listener)?
+    std.sys.Stdio.write_out("viewing $path at http://127.0.0.1:$bound/\nIt reloads when the script is saved. Stop it with Ctrl+C.\n")?
+    let live = Live.new(path)
+    while true {
+        let fd = std.sys.Net.accept(listener)?
+        // A browser that hangs up early is not a problem for the next one.
+        try {
+            if read_request(fd)? is .Some(request) { std.sys.Net.send(fd, live.answer(request, bound))? }
+        } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("a browser hung up early") }
+        std.sys.Net.close_quiet(move fd)
+    }
+}

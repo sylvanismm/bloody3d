@@ -1,0 +1,476 @@
+/// The desktop window: lists the models in a folder, shows one in 3D and follows changes to it.
+namespace bloody3d
+
+extern service Console {
+    fn drop_console() = "bloody3d_drop_console"
+    fn dress_window() = "bloody3d_dress_window"
+}
+
+@derive(Copy)
+pub enum Act {
+    Open(u64)
+    /// Hide or show a part.
+    Flip(u64)
+    /// A pointer went down on the picture; true slides the model instead of turning it.
+    Grab(f32, f32, bool)
+    Move(f32, f32)
+    Drop
+    Turn(f64, f64)
+    Zoom(f64)
+    Look(f64, f64)
+    Settle
+    Tick
+}
+
+/// The floating panel, the space around it, and the space for the title and the toolbar.
+const SIDE: f32 = 264.0
+const EDGE: f32 = 24.0
+const TOP: f64 = 112.0
+const BOTTOM: f64 = 112.0
+/// How long a camera move takes.
+const GLIDE_NS: u64 = 420_000_000
+const SLOT: ui.ExternalSlot = ui.ExternalSlot { raw: 1 }
+
+/// Where the camera is.
+@derive(Copy)
+pub struct Pose { around: f64, above: f64, center: V3, scale: f64 }
+
+pub struct Desk {
+    root: str
+    pub files: Vec<str> = []
+    pub open: str = ""
+    /// The first frame says that a model is opening; the next one opens it.
+    waiting: bool = false
+    pub live: Live
+    seen: u64 = 0
+    /// The model packed small for drawing; the full meshes are not kept.
+    pub model: Model = Model {}
+    /// The last picture, kept for the next one so that each frame does not ask for new memory.
+    pub frame: Vec<u8> = []
+    stage: Option<Stage> = .None
+    pub hidden: Vec<bool> = []
+    around: f64 = 32.0
+    above: f64 = 30.0
+    /// The point of the model in the middle of the picture, and points of screen for each unit.
+    center: V3 = v3(0.0, 0.0, 0.0)
+    pub scale: f64 = 1.0
+    /// The scale at which the whole model just fits.
+    fit: f64 = 1.0
+    /// The person zoomed or slid the model; until then it is kept fitted.
+    placed: bool = false
+    /// The size of the picture in points, and pixels for each point.
+    w: f64 = 800.0
+    h: f64 = 600.0
+    dpi: f64 = 1.0
+    grab: Option<(f32, f32, bool)> = .None
+    rough: bool = false
+    dirty: bool = true
+    /// Where a camera move began and where it ends, and when it began.
+    glide: Option<(Pose, Pose, u64)> = .None
+    check: bool = false
+}
+
+/// The .b3d files under `root`, the one that changed last first: that is what an agent is working on.
+/// Hidden folders are left out.
+/// shortcut: looks 5 folders deep and at 5000 entries, so a window opened on a whole disk stays quick; add a folder picker if projects outgrow that.
+pub fn find_models(root: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<(i64, str)> = []
+    let left: Vec<(str, u64)> = [("", 0)]
+    let looked: u64 = 0
+    let next: u64 = 0
+    while next < left.len() {
+        let (dir, depth) = left[next].clone()
+        next += 1
+        let found = std.sys.Fs.list(std.path.join(root, dir)) catch { std.sys.IoError { .. } => continue }
+        for e in found {
+            looked += 1
+            if looked > 5000 { break }
+            if e.hidden || e.name.starts_with(".") { continue }
+            let at = if dir.is_empty() { e.name.clone() } else { "$dir/${e.name}" }
+            if e.kind == .Dir && depth < 5 { left.push((at, depth + 1)) } else if e.kind == .File && e.name.ends_with(".b3d") {
+                let st = std.sys.Fs.stat(std.path.join(root, at)) catch { std.sys.IoError { .. } => continue }
+                out.push((0 - st.modified.ns, at))
+            }
+        }
+    }
+    out.sort()
+    [f.1.clone() for f in out]
+}
+
+/// The folder of a listed model and its file name.
+pub fn split_model(file: str) -> (str, str) {
+    let at = file.split("/")
+    let name = at[at.len() - 1].clone()
+    (if at.len() > 1 { file[..file.len() - name.len() - 1].clone() } else { "" }, name)
+}
+
+/// The name shown for a model: `examples/racing_car.b3d` is "Racing car".
+pub fn title_of(file: str) -> str {
+    let name = split_model(file).1.replace("_", " ")
+    let bare = name[..name.len() - 4]
+    if bare.is_empty() { return "Untitled" }
+    let first = bare.byte(0)
+    let head = bare[..1].clone()
+    let rest = bare[1..].clone()
+    if first >= 'a' && first <= 'z' { head = std.text.ascii_upper_str(head) }
+    "$head$rest"
+}
+
+pub fn Desk.new(root: str) -> Desk needs { std.sys.Fs } { Desk { root: root.clone(), files: find_models(root), live: Live.new("") } }
+
+/// Starts opening a model; `work` loads it.
+pub fn Desk.pick(mut s: Desk, name: str) {
+    s.open = name.clone()
+    s.live = Live.new(std.path.join(s.root, name))
+    s.seen = 0
+    s.waiting = true
+}
+
+/// Reads the script again if it changed.
+pub fn Desk.load(mut s: Desk) needs { std.sys.Fs, std.tasks.Tasks } {
+    s.live.refresh()
+    if s.live.version == s.seen { return }
+    let first = s.seen == 0
+    s.seen = s.live.version
+    s.model = Model.of(s.live.parts)
+    s.live.parts = []
+    if first || s.hidden.len() != s.model.names.len() { s.hidden = Vec.filled(s.model.names.len(), false) }
+    s.stage = .Some(Stage.of(s.model, s.hidden))
+    if first { s.look(32.0, 24.0) } else if !s.placed { s.look(s.around, s.above) }
+    s.dirty = true
+}
+
+/// The camera at an angle that fits the whole model between the panel, the title and the toolbar.
+priv fn Desk.fitted(s: Desk, around: f64, above: f64) -> Pose {
+    let Some(stage) = s.stage else { return Pose { around, above, center: s.center, scale: s.scale } }
+    let w = std.f64.max(80.0, s.w - (SIDE + EDGE * 5.0).to_f64())
+    let h = std.f64.max(80.0, s.h - TOP - BOTTOM)
+    let f = stage.fit(orbit_axes(around, above), s.model, w, h)
+    Pose { around, above, center: f.right.mul(f.mid.x).add(f.up.mul(f.mid.y)).add(f.back.mul(f.mid.z)), scale: f.scale }
+}
+
+priv fn Desk.stand(mut s: Desk, p: Pose) {
+    s.around = p.around
+    s.above = p.above
+    s.center = p.center
+    s.scale = p.scale
+    s.dirty = true
+}
+
+/// Turns the camera to an angle and fits the whole model in the picture, at once.
+pub fn Desk.look(mut s: Desk, around: f64, above: f64) {
+    let p = s.fitted(around, above)
+    s.stand(p)
+    s.fit = p.scale
+    s.placed = false
+    s.glide = .None
+}
+
+/// Moves the camera along to where it should be at `now`. True while it is still on its way.
+pub fn Desk.step(mut s: Desk, now: u64) -> bool {
+    let Some((from, to, start)) = s.glide else { return false }
+    let t = std.f64.min(1.0, (std.num.max(now, start) - start).to_f64() / GLIDE_NS.to_f64())
+    if t >= 1.0 {
+        s.glide = .None
+        s.rough = false
+        s.stand(to)
+        return false
+    }
+    let k = t * t * (3.0 - 2.0 * t)
+    s.rough = true
+    s.stand(Pose { around: from.around + (to.around - from.around) * k, above: from.above + (to.above - from.above) * k, center: from.center.add(to.center.sub(from.center).mul(k)), scale: from.scale * std.f64.pow(to.scale / from.scale, k) })
+    true
+}
+
+pub fn Desk.resize(mut s: Desk, info: ui.WindowInfo) {
+    let w = std.f64.max(64.0, info.w.to_f64())
+    let h = std.f64.max(64.0, info.h.to_f64())
+    let dpi = std.f64.clamp(info.scale.to_f64(), 0.5, 4.0)
+    if w == s.w && h == s.h && dpi == s.dpi { return }
+    s.w = w
+    s.h = h
+    s.dpi = dpi
+    if !s.placed { s.look(s.around, s.above) }
+    s.dirty = true
+}
+
+pub fn Desk.act(mut s: Desk, a: Act) needs { std.sys.Clock, std.tasks.Tasks } {
+    if a is .Grab(_, _, _) | .Turn(_, _) | .Zoom(_) { s.glide = .None }
+    match a {
+        .Open(i) => if i < s.files.len() { s.pick(s.files[i].clone()) }
+        .Flip(i) => if i < s.hidden.len() {
+            s.hidden[i] = !s.hidden[i]
+            // A hidden part casts no shadow.
+            s.stage = .Some(Stage.of(s.model, s.hidden))
+        }
+        .Grab(x, y, slide) => s.grab = .Some((x, y, slide))
+        .Move(x, y) => if s.grab is .Some((x0, y0, slide)) {
+            let dx = (x - x0).to_f64()
+            let dy = (y - y0).to_f64()
+            s.grab = .Some((x, y, slide))
+            s.rough = true
+            if slide {
+                s.placed = true
+                let (right, up, _) = orbit_axes(s.around, s.above)
+                s.center = s.center.sub(right.mul(dx / s.scale)).add(up.mul(dy / s.scale))
+            } else { s.act(.Turn(0.0 - dx * 0.4, dy * 0.4)) }
+        }
+        .Drop => {
+            s.grab = .None
+            s.rough = false
+        }
+        .Turn(x, y) => {
+            s.around = std.f64.rem_euclid(s.around + x, 360.0)
+            s.above = std.f64.clamp(s.above + y, -89.0, 89.0)
+        }
+        .Zoom(by) => {
+            s.scale = std.f64.clamp(s.scale * by, s.fit * 0.1, s.fit * 100.0)
+            s.placed = true
+            s.rough = true
+        }
+        .Look(x, y) => {
+            let to = s.fitted(x, y)
+            // The short way around.
+            let turn = std.f64.rem_euclid(x - s.around + 180.0, 360.0) - 180.0
+            s.glide = .Some((Pose { around: x - turn, above: s.above, center: s.center, scale: s.scale }, to, std.sys.Clock.now()))
+            s.fit = to.scale
+            s.placed = false
+        }
+        .Settle => if s.grab is .None { s.rough = false }
+        .Tick => {
+            s.check = true
+            return
+        }
+    }
+    s.dirty = true
+}
+
+/// Draws the picture into the first `w * h * 4` bytes of `frame` and returns its size in pixels. While
+/// the model moves it is coarser, to keep up with the hand.
+pub fn Desk.paint(mut s: Desk) -> (u64, u64) needs { std.tasks.Tasks } {
+    let k = if s.rough { std.f64.min(1.0, s.dpi) } else { s.dpi }
+    let w = (s.w * k).to_u64()
+    let h = (s.h * k).to_u64()
+    // Kept at the largest size so far: a rough picture is smaller and fits in the same bytes.
+    if s.frame.len() < w * h * 4 { s.frame = Vec.filled(w * h * 4, 255u8) }
+    if s.stage is .Some(stage) {
+        let (right, up, back) = orbit_axes(s.around, s.above)
+        let c = s.center
+        let sight = Sight { right, up, back, mid: v3(c.dot(right), c.dot(up), c.dot(back)), scale: s.scale * k }
+        draw_stage(stage, s.model, s.hidden, sight, (SIDE + EDGE).to_f64() * 0.5 * k, if s.rough { 1 } else { 2 }, w, h, mut s.frame.slice_mut(0, w * h * 4))
+    }
+    (w, h)
+}
+
+priv fn gray(level: u8) -> ui.Color { ui.Color.srgb(level, level, level, 1.0) }
+
+/// Raised black glass: a soft fall of light from the top, a thin bright rim, and a shadow on the floor.
+priv fn slab(radius: f32) -> ui.Style {
+    ui.Style { radius, gradient: .Some(ui.Gradient { from: gray(30), to: gray(8), vertical: true, rim_alpha: 0.14 }), border_w: 1.0, shadow_blur: 44.0, shadow_dy: 18.0, shadow_alpha: 0.34 }
+}
+
+/// A raised white key, for what is chosen now.
+priv fn raised(base: ui.Style) -> ui.Style {
+    ui.Style { bg: .None, hover_bg: .None, gradient: .Some(ui.Gradient { from: gray(255), to: gray(214), vertical: true, rim_alpha: 0.9 }), border_w: 1.0, color: .Some(gray(10)), shadow_blur: 12.0, shadow_dy: 4.0, shadow_alpha: 0.5, ..base }
+}
+
+priv const VIEWS: [(str, f64, f64); 4] = [("3D", 32.0, 24.0), ("Front", 0.0, 0.0), ("Side", 90.0, 0.0), ("Top", 0.0, 89.0)]
+
+priv fn draw_desk(_id: ui.app.Main, s: Desk, mut v: ui.View<Act>) {
+    v.stack("all", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(gray(243)) }) }) { mut v =>
+        if s.seen > 0 {
+            v.image("scene", ui.Size { w: s.w.to_f32(), h: s.h.to_f32() }, ui.ImageId.external(SLOT))
+            v.on_input { move e => match e.kind {
+                .Down { button, .. } => .Send(Act.Grab(e.x, e.y, button != .Left || e.mods.shift))
+                .Move => if s.grab is .Some(_) { .Send(Act.Move(e.x, e.y)) } else { .Pass }
+                .Up { .. } | .Cancel => .Send(Act.Drop)
+                .Wheel { dy, .. } => .Send(Act.Zoom(std.f64.pow(0.994, std.f64.clamp(dy.to_f64(), -100.0, 100.0))))
+                .Key { key, .. } => match key {
+                    .Left => .Send(Act.Turn(-10.0, 0.0))
+                    .Right => .Send(Act.Turn(10.0, 0.0))
+                    .Up => .Send(Act.Turn(0.0, 10.0))
+                    .Down => .Send(Act.Turn(0.0, -10.0))
+                    .PageUp => .Send(Act.Zoom(1.2))
+                    .PageDown => .Send(Act.Zoom(1.0 / 1.2))
+                    _ => .Pass
+                }
+                _ => .Pass
+            } }
+        }
+        v.row("over", ui.Box { h: .Fill, gap: EDGE * 1.5, pad: ui.Insets.all(EDGE) }) { mut v =>
+            v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill, gap: 16.0 }) { mut v =>
+                v.col("models", ui.Box { h: .Fill, style: v.style(slab(20.0)) }) { mut v => draw_models(s, mut v) }
+                keep_input(mut v)
+                if !s.model.names.is_empty() {
+                    v.col("parts", ui.Box { h: .Fill, style: v.style(slab(20.0)) }) { mut v => draw_parts_card(s, mut v) }
+                    keep_input(mut v)
+                }
+            }
+            v.col("main", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("drop", .Fill, .Fixed { pt: 4.0 })
+                draw_title(s, mut v)
+                v.spacer("rest", .Fill, .Fill)
+                draw_bar(s, mut v)
+            }
+        }
+    }
+}
+
+/// Keeps the pointer and wheel over the card just drawn from reaching the 3D view below it, so its
+/// list scrolls and a right-drag there does not move the model. The input then goes on as usual.
+priv fn keep_input(mut v: ui.View<Act>) {
+    v.on_input { move _e => .Pass }
+}
+
+priv fn draw_title(s: Desk, mut v: ui.View<Act>) {
+    let big = v.style(ui.Style { color: .Some(gray(12)), font: ui.Font { size_pt: 30.0, face: ui.FACE_SEMIBOLD } })
+    let small = v.style(ui.Style { color: .Some(gray(96)), font: ui.Font { size_pt: 13.0 } })
+    v.col("title", ui.Box { gap: 8.0 }) { mut v =>
+        if s.open.is_empty() {
+            v.text("name", "Nothing here yet", big)
+            v.text("facts", "Models that agents save in this folder appear here.", small)
+            return
+        }
+        v.text("name", title_of(s.open), big)
+        if s.waiting { v.text("facts", "Opening...", small) } else if s.seen > 0 { v.text("facts", s.summary(), small) }
+        if !s.waiting && !s.live.error.is_empty() {
+            v.row("wrong", ui.Box { w: .Hug, pad: ui.Insets.xy(16.0, 10.0), style: v.style(slab(12.0)) }) { mut v =>
+                v.text("error", "Script error: ${s.live.error}", v.style(ui.Style { color: .Some(gray(255)), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } }))
+            }
+        }
+    }
+}
+
+priv fn draw_bar(s: Desk, mut v: ui.View<Act>) {
+    let key = ui.Style { pad: ui.Insets.xy(18.0, 9.0), corners: .Capsule, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.10)), color: .Some(gray(190)), font: ui.Font { size_pt: 13.0, face: ui.FACE_MEDIUM } }
+    let plain = v.style(key)
+    let chosen = v.style(raised(key))
+    let quiet = v.style(ui.Style { color: .Some(gray(110)), font: ui.Font { size_pt: 12.0 } })
+    let (around, above) = if s.glide is .Some((_, to, _)) { (to.around, to.above) } else { (s.around, s.above) }
+    v.row("bottom", ui.Box { align: .Center, justify: .SpaceBetween, gap: 24.0 }) { mut v =>
+        v.row("bar", ui.Box { w: .Hug, gap: 4.0, align: .Center, pad: ui.Insets.all(6.0), style: v.style(ui.Style { corners: .Capsule, ..slab(24.0) }) }) { mut v =>
+            for l in VIEWS { v.button_styled(l.0, l.0, if around == l.1 && above == l.2 { chosen } else { plain }, Act.Look(l.1, l.2)) }
+            v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fixed { pt: 18.0 }, style: v.style(ui.Style { bg: .Some(gray(64)) }) })
+            v.button_styled("Fit", "Fit", plain, Act.Look(s.around, s.above))
+        }
+        if s.w >= 1040.0 { v.text("help", "Drag to turn   /   Shift + drag to move   /   Scroll to zoom", quiet) }
+    }
+}
+
+/// Space between a card's edge and its list, which leaves out the rows' own padding.
+priv const CARD: ui.Insets = ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 14.0 }
+
+priv fn draw_models(s: Desk, mut v: ui.View<Act>) {
+    let item = ui.Style { pad: ui.Insets.xy(14.0, 9.0), radius: 11.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.08)), color: .Some(gray(204)), font: ui.Font { size_pt: 13.5 }, text_align: .Some(.Left) }
+    let plain = v.style(item)
+    let chosen = v.style(raised(ui.Style { font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD }, ..item }))
+    v.row("brand", ui.Box { pad: ui.Insets { left: 28.0, top: 26.0, right: 28.0, bottom: 20.0 } }) { mut v =>
+        v.text("word", "bloody3d", v.style(ui.Style { color: .Some(gray(255)), font: ui.Font { size_pt: 18.0, face: ui.FACE_SEMIBOLD } }))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 2.0, pad: CARD }) { mut v =>
+        for i in 0..s.files.len() {
+            v.button_box("m${s.files[i]}", title_of(s.files[i]), .Fill, .Hug, if s.files[i] == s.open { chosen } else { plain }, Act.Open(i))
+        }
+    }
+}
+
+priv fn draw_parts_card(s: Desk, mut v: ui.View<Act>) {
+    v.row("head", ui.Box { pad: ui.Insets { left: 28.0, top: 24.0, right: 28.0, bottom: 12.0 } }) { mut v =>
+        v.text("t", "Parts", v.style(ui.Style { color: .Some(gray(255)), font: ui.Font { size_pt: 13.5, face: ui.FACE_SEMIBOLD } }))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 0.0, pad: CARD }) { mut v =>
+        for i in 0..s.model.names.len() { draw_part(mut v, i, s.model.names[i], !s.hidden[i]) }
+    }
+}
+
+/// A part's row: a white light is on while the part is shown.
+priv fn draw_part(mut v: ui.View<Act>, i: u64, name: str, shown: bool) {
+    v.stack("p$i", ui.Box { h: .Fixed { pt: 34.0 } }) { mut v =>
+        let label = v.style(ui.Style { pad: ui.Insets { left: 34.0, top: 8.0, right: 12.0, bottom: 8.0 }, radius: 10.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.srgb(255, 255, 255, 0.08)), color: .Some(gray(if shown { 200 } else { 104 })), font: ui.Font { size_pt: 13.0 }, text_align: .Some(.Left) })
+        v.button_box("flip", name.replace("_", " "), .Fill, .Fill, label, Act.Flip(i))
+        v.describe_switch(shown)
+        v.row("lamp", ui.Box { h: .Fill, align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+            v.decorative()
+            let dot = if shown { ui.Style { corners: .Circle, bg: .Some(gray(255)), shadow_blur: 8.0, shadow_alpha: 0.6 } } else { ui.Style { corners: .Circle, border_w: 1.5, border: .Some(gray(92)) } }
+            v.rect("dot", ui.Box { w: .Fixed { pt: 8.0 }, h: .Fixed { pt: 8.0 }, style: v.style(dot) })
+        }
+    }
+}
+
+priv fn grouped(n: u64) -> str {
+    let digits = "$n"
+    let out = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn Desk.summary(s: Desk) -> str {
+    let tris = s.model.tri_count()
+    let n = s.model.names.len()
+    let (folder, _) = split_model(s.open)
+    "${if folder.is_empty() { "" } else { "$folder  /  " }}$n ${if n == 1 { "part" } else { "parts" }}  /  ${grouped(tris)} triangles"
+}
+
+/// The folder and the name of a full path. `std.path.parent` alone does not split at a backslash.
+pub fn split_path(full: str) -> (str, str) {
+    let kind = std.path.host_flavor()
+    (std.path.parent_in(kind, full) ?? ".", std.path.file_name_in(kind, full) ?? full)
+}
+
+/// Opens the window on a folder, or on one .b3d file and the folder around it. Returns when it closes.
+pub fn show_desktop(target: str) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks, ui.WindowHost, Console } fails { Error } {
+    let full = std.sys.Fs.resolve(target) catch { _ => fail Error { msg: "could not read '$target'" } }
+    let kind = (std.sys.Fs.stat(full) catch { _ => fail Error { msg: "could not read '$target'" } }).kind
+    let one = kind == .File
+    let (folder, name) = split_path(full)
+    let s = Desk.new(if one { folder } else { full })
+    if one { s.pick(name) } else if !s.files.is_empty() { s.act(.Open(0)) }
+    let r = ui.app.Runner.open<ui.app.Main, Act>()
+    defer r.close()
+    let shown = false
+    while r.next(mut s, { s, mut sh =>
+        sh.window_with(ui.app.MAIN, if s.open.is_empty() { "bloody3d" } else { "${s.open} - bloody3d" }, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(1280.0, 820.0), min: .Some(ui.app.Size.new(820.0, 560.0)) }
+            theme: .Light
+        })
+        sh.every("tick", std.time.millis(1500), Act.Tick)
+    }, draw_desk, { mut s, move a, mut c =>
+        s.act(a)
+        if a is .Zoom(_) { c.after(std.time.millis(250), Act.Settle) }
+    }) {
+        if !shown {
+            if !r.is_open(ui.app.MAIN) { fail Error { msg: "could not open a window" } }
+            shown = true
+            Console.drop_console()
+            Console.dress_window()
+            r.wake_now()
+            continue
+        }
+        if r.window(ui.app.MAIN) is .Some(info) { s.resize(info) }
+        if s.waiting {
+            // Read in this thread, so the window stands still for the second or two a large model takes.
+            s.load()
+            s.waiting = false
+            r.invalidate(ui.app.MAIN)
+        } else if s.check {
+            s.check = false
+            let files = find_models(s.root)
+            let error = s.live.error.clone()
+            if !s.open.is_empty() { s.load() }
+            if files != s.files || error != s.live.error || s.dirty { r.invalidate(ui.app.MAIN) }
+            s.files = files
+            if s.open.is_empty() { s.act(.Open(0)) }
+        }
+        if s.step(std.sys.Clock.now()) { r.wake_now() }
+        if s.dirty && s.seen > 0 {
+            s.dirty = false
+            let (w, h) = s.paint()
+            let _ = r.with_window(ui.app.MAIN) { mut w0 => { let _ = w0.upload_external(SLOT, s.frame[0..w * h * 4], w, h, .Rgba8) } }
+            // A new picture alone does not make the window draw itself again.
+            r.invalidate(ui.app.MAIN)
+        }
+    }
+}

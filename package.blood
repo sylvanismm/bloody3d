@@ -1,0 +1,14 @@
+Package {
+    name: "bloody3d"
+    version: "0.1.0"
+    entry: "bloody3d.main"
+    toolchain: "0.0.23"
+    deps: [
+        Dep { name: "image", source: .Blood, caps: [] }
+        Dep { name: "mcp", source: .Blood, caps: [] }
+        Dep { name: "mcp.stdio", source: .Blood, caps: [.Stdio] }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+    ffi: .Some { value: Ffi { symbols: ["bloody3d_drop_console", "bloody3d_dress_window"], common: Link { c_sources: ["window.c"], include_dirs: ["."] }, windows: Link { libs: ["user32", "dwmapi"] } } }
+}

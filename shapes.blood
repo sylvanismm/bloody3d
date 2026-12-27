@@ -1,0 +1,573 @@
+/// Basic solids. Everything is either an extruded outline or a profile turned around Z.
+namespace bloody3d
+
+priv fn plane_of(a: V3, b: V3, c: V3) -> Face {
+    let n = b.sub(a).cross(c.sub(a)).unit()
+    Face { n, d: n.dot(a), mat: 0 }
+}
+
+priv fn Mesh.add_face(mut m: Mesh, f: Face) -> u32 {
+    m.faces.push(f)
+    (m.faces.len() - 1).to_u32()
+}
+
+priv fn empty_mesh() -> Mesh { Mesh { mats: [Material {}] } }
+
+/// Extrudes an outline, with optional holes, from `z0` to `z1`.
+/// `round` gives the edges around both ends a radius.
+pub fn extrude(outline: Vec<P2>, holes: Vec<Vec<P2>>, z0: f64, z1: f64, round: f64) -> Mesh fails { Error } {
+    if !(z1 > z0) { fail Error { msg: "extrude needs its end above its start" } }
+    if round * 2.0 >= z1 - z0 { fail Error { msg: "extrude 'round' must be less than half the thickness" } }
+    let pts: Vec<P2> = []
+    let loops: Vec<Vec<u32>> = []
+    for k in 0..=holes.len() {
+        let ring: [P2] = if k == 0 { outline } else { holes[k - 1] }
+        let ids: Vec<u32> = []
+        for p in ring {
+            ids.push(pts.len().to_u32())
+            pts.push(p)
+        }
+        if (loop_area(pts, ids) > 0.0) != (k == 0) { ids.reverse() }
+        loops.push(ids)
+    }
+    check_outlines(pts, loops)?
+    for h in 1..loops.len() {
+        if !in_loop(pts, loops[0], pts[loops[h][0].to_u64()]) { fail Error { msg: "a hole lies outside its outline" } }
+    }
+    let m = empty_mesh()
+    let n = pts.len().to_u32()
+    let steps: u64 = if round > 0.0 { ROUND_STEPS } else { 0 }
+    let cap = if round > 0.0 { inset(pts, loops, round)? } else { pts.clone() }
+    // Layers from the bottom up; the first and last are the caps.
+    for k in 0..(steps * 2 + 2) {
+        let low = k <= steps
+        let (s, c) = sin_cos_deg(90.0 * (if low { k } else { steps * 2 + 1 - k }).to_f64() / ROUND_STEPS.to_f64())
+        let moved = if round > 0.0 { inset(pts, loops, round * (1.0 - s))? } else { pts.clone() }
+        let rise = round * (1.0 - c)
+        for p in moved { m.verts.push(v3(p.x, p.y, if low { z0 + rise } else { z1 - rise })) }
+    }
+    let last = n * (steps * 2 + 1).to_u32()
+    let bottom = m.add_face(Face { n: v3(0.0, 0.0, -1.0), d: 0.0 - z0, mat: 0 })
+    let top = m.add_face(Face { n: v3(0.0, 0.0, 1.0), d: z1, mat: 0 })
+    let outer = loops[0].clone()
+    let inner = [loops[i].clone() for i in 1..loops.len()]
+    for t in triangulate(cap, outer, inner, 0.0)? {
+        m.tris.push(Tri { a: t.0, b: t.2, c: t.1, face: bottom })
+        m.tris.push(Tri { a: t.0 + last, b: t.1 + last, c: t.2 + last, face: top })
+    }
+    for ring in loops {
+        for i in 0..ring.len() {
+            let a = ring[i]
+            let b = ring[(i + 1) % ring.len()]
+            for k in 0..(steps * 2 + 1) {
+                let up = n * k.to_u32()
+                m.add_quad(a + up, b + up, b + up + n, a + up + n)
+            }
+        }
+    }
+    m
+}
+
+/// Straight pieces in each rounded edge.
+const ROUND_STEPS: u64 = 6
+
+/// Adds a four-sided patch: one face when it is flat, two when it is bent. Repeated corners are left out.
+priv fn Mesh.add_quad(mut m: Mesh, a: u32, b: u32, c: u32, d: u32) {
+    let va = m.verts[a.to_u64()]
+    let vb = m.verts[b.to_u64()]
+    let vc = m.verts[c.to_u64()]
+    let vd = m.verts[d.to_u64()]
+    let first = a != b && b != c
+    let second = c != d && d != a
+    let size = vc.sub(va).len() + vd.sub(vb).len()
+    if first {
+        let f = plane_of(va, vb, vc)
+        let id = m.add_face(f)
+        m.tris.push(Tri { a, b, c, face: id })
+        if second && std.f64.abs(f.n.dot(vd) - f.d) <= size * 1e-9 {
+            m.tris.push(Tri { a, b: c, c: d, face: id })
+            return
+        }
+    }
+    if second {
+        let id = m.add_face(plane_of(va, vc, vd))
+        m.tris.push(Tri { a, b: c, c: d, face: id })
+    }
+}
+
+/// Moves every side of the outlines into the material by `by`. The loops run with the material on their left.
+priv fn inset(pts: [P2], loops: Vec<Vec<u32>>, by: f64) -> Vec<P2> fails { Error } {
+    let out = [p for p in pts]
+    for ring in loops {
+        let n = ring.len()
+        for i in 0..n {
+            let a = pts[ring[(i + n - 1) % n].to_u64()]
+            let p = pts[ring[i].to_u64()]
+            let b = pts[ring[(i + 1) % n].to_u64()]
+            let la = std.f64.hypot(p.x - a.x, p.y - a.y)
+            let lb = std.f64.hypot(b.x - p.x, b.y - p.y)
+            let na = p2((a.y - p.y) / la, (p.x - a.x) / la)
+            let nb = p2((p.y - b.y) / lb, (b.x - p.x) / lb)
+            let k = by / std.f64.max(1.0 + na.x * nb.x + na.y * nb.y, 1e-6)
+            out[ring[i].to_u64()] = p2(p.x + (na.x + nb.x) * k, p.y + (na.y + nb.y) * k)
+        }
+        for i in 0..n {
+            let a = ring[i].to_u64()
+            let b = ring[(i + 1) % n].to_u64()
+            let same = (out[b].x - out[a].x) * (pts[b].x - pts[a].x) + (out[b].y - out[a].y) * (pts[b].y - pts[a].y)
+            if !(same > 0.0) { fail Error { msg: "extrude 'round' is too large for this outline" } }
+        }
+    }
+    check_outlines(out, loops) catch { _ => fail Error { msg: "extrude 'round' is too large for this outline" } }
+    out
+}
+
+/// Skins outlines standing at rising heights, with a smooth curve through matching points.
+/// Each outline has the same number of points; `steps` pieces are made between neighbors.
+pub fn loft(given: Vec<(f64, Vec<P2>)>, steps: u64) -> Mesh fails { Error } {
+    if given.len() < 2 { fail Error { msg: "loft needs at least 2 sections" } }
+    let sections = given.clone()
+    // Listing the sections from the far end works as well.
+    if sections[0].0 > sections[sections.len() - 1].0 { sections.reverse() }
+    let n = sections[0].1.len()
+    let zs = [s.0 for s in sections]
+    for i in 0..sections.len() {
+        if sections[i].1.len() != n { fail Error { msg: "loft sections need the same number of points; section ${i + 1} has ${sections[i].1.len()}, the first has $n" } }
+        if i > 0 && !(zs[i] - zs[i - 1] > 1.0e-6) { fail Error { msg: "loft positions must all rise or all fall from one section to the next" } }
+    }
+    // Between two sections alone, a curve is a straight line.
+    let pieces = if sections.len() == 2 { 1 } else { steps }
+    let layers = (sections.len() - 1) * pieces + 1
+    if n * layers * 2 > MAX_TRIS { fail Error { msg: "loft would pass the limit of $MAX_TRIS triangles; use fewer points or steps" } }
+    let rings: Vec<Vec<P2>> = [[] for _ in 0..layers]
+    for i in 0..n {
+        let xs = through(zs, [s.1[i].x for s in sections], pieces, false)
+        let ys = through(zs, [s.1[i].y for s in sections], pieces, false)
+        for k in 0..layers { rings[k].push(p2(xs[k], ys[k])) }
+    }
+    let heights = through(zs, zs, pieces, false)
+    let ids = [i.to_u32() for i in 0..n]
+    if loop_area(rings[0], ids) < 0.0 { ids.reverse() }
+    let m = empty_mesh()
+    for k in 0..layers {
+        check_outlines(rings[k], [ids.clone()])?
+        if loop_area(rings[k], ids) < 0.0 { fail Error { msg: "loft sections must all list their points in the same direction" } }
+        for p in rings[k] { m.verts.push(v3(p.x, p.y, heights[k])) }
+    }
+    let up = n.to_u32()
+    let last = up * (layers - 1).to_u32()
+    let bottom = m.add_face(Face { n: v3(0.0, 0.0, -1.0), d: 0.0 - zs[0], mat: 0 })
+    let top = m.add_face(Face { n: v3(0.0, 0.0, 1.0), d: zs[zs.len() - 1], mat: 0 })
+    for t in triangulate(rings[0], ids, [], 0.0)? { m.tris.push(Tri { a: t.0, b: t.2, c: t.1, face: bottom }) }
+    for t in triangulate(rings[layers - 1], ids, [], 0.0)? { m.tris.push(Tri { a: t.0 + last, b: t.1 + last, c: t.2 + last, face: top }) }
+    for k in 0..(layers - 1) {
+        let base = up * k.to_u32()
+        for i in 0..n {
+            let a = ids[i] + base
+            let b = ids[(i + 1) % n] + base
+            m.add_quad(a, b, b + up, a + up)
+        }
+    }
+    m
+}
+
+/// A round bar along a path.
+pub fn tube(path: Vec<V3>, r: f64, segs: u64, steps: u64) -> Mesh fails { Error } {
+    let ring: Vec<P2> = []
+    for s in 0..segs {
+        let (sn, cs) = sin_cos_deg(360.0 * s.to_f64() / segs.to_f64())
+        ring.push(p2(r * cs, r * sn))
+    }
+    sweep(ring, path, steps)?
+}
+
+/// Runs an outline along a path. Corners are mitered; `steps` above 1 bends smoothly through the points.
+/// Seen from behind, outline x points right and y up; on a path that starts out vertical they are X and Y.
+/// A path that ends where it starts makes a closed ring.
+pub fn sweep(outline: Vec<P2>, path: Vec<V3>, steps: u64) -> Mesh fails { Error } {
+    let closed = path.len() > 3 && path[0].sub(path[path.len() - 1]).len() < 1.0e-6
+    let through_pts = path.clone()
+    if closed {
+        // One more point on each side bends the seam like every other corner.
+        through_pts = [path[path.len() - 2]]
+        for p in path { through_pts.push(p) }
+        through_pts.push(path[1])
+    }
+    if path.len() < 2 { fail Error { msg: "tube and sweep need at least 2 points" } }
+    let at: Vec<f64> = [0.0]
+    for i in 1..through_pts.len() {
+        let d = through_pts[i].sub(through_pts[i - 1]).len()
+        if d < 1.0e-6 { fail Error { msg: "path points must differ from their neighbors" } }
+        at.push(at[i - 1] + d)
+    }
+    let xs = through(at, [p.x for p in through_pts], steps, true)
+    let ys = through(at, [p.y for p in through_pts], steps, true)
+    let zs = through(at, [p.z for p in through_pts], steps, true)
+    let skip = if closed { steps } else { 0 }
+    let pts = [v3(xs[i], ys[i], zs[i]) for i in skip..(xs.len() - skip)]
+    let dirs = [pts[i + 1].sub(pts[i]).unit() for i in 0..(pts.len() - 1)]
+    let d0 = dirs[0]
+    let upright = std.f64.abs(d0.z) < 0.999
+    let u = if upright { d0.cross(v3(0.0, 0.0, 1.0)).unit() } else { v3(1.0, 0.0, 0.0).sub(d0.mul(d0.x)).unit() }
+    let w = d0.cross(u)
+    // `w` completes the frame; the outline's own y may point the other way.
+    let flip = if w.dot(if upright { v3(0.0, 0.0, 1.0) } else { v3(0.0, 1.0, 0.0) }) < 0.0 { -1.0 } else { 1.0 }
+    let flat = [p2(p.x, p.y * flip) for p in outline]
+    let ids = [i.to_u32() for i in 0..flat.len()]
+    if loop_area(flat, ids) < 0.0 { ids.reverse() }
+    check_outlines(flat, [ids.clone()])?
+    let m = empty_mesh()
+    let segs = flat.len()
+    let start_n = if closed { dirs[dirs.len() - 1].add(d0).unit() } else { d0 }
+    if !(d0.dot(start_n) > 0.2) { fail Error { msg: "the path turns too sharply at its start" } }
+    for p in flat {
+        let q = pts[0].add(u.mul(p.x)).add(w.mul(p.y))
+        m.verts.push(q.sub(d0.mul(q.sub(pts[0]).dot(start_n) / d0.dot(start_n))))
+    }
+    for k in 1..pts.len() {
+        // Every edge runs on straight until it meets the plane halfway between both directions.
+        let d = dirs[k - 1]
+        let n = if k < dirs.len() { d.add(dirs[k]).unit() } else if closed { start_n } else { d }
+        for s in 0..segs {
+            let p = m.verts[(k - 1) * segs + s]
+            let go = pts[k].sub(p).dot(n) / d.dot(n)
+            if !(d.dot(n) > 0.2) || !(go > 0.0) { fail Error { msg: "the path turns too sharply for the outline's size near point ${(k - 1) / steps + 1}" } }
+            m.verts.push(p.add(d.mul(go)))
+        }
+    }
+    let n = segs.to_u32()
+    let layers = (pts.len() - 1).to_u32()
+    let last = n * layers
+    if closed {
+        for s in 0..segs {
+            if m.verts[last.to_u64() + s].sub(m.verts[s]).len() > 1.0e-6 * at[at.len() - 1] { fail Error { msg: "this closed path twists, so its ends do not meet; keep it in one plane" } }
+        }
+        m.verts.truncate(last.to_u64())
+    } else {
+        let end = dirs[dirs.len() - 1]
+        let from = m.add_face(Face { n: d0.mul(-1.0), d: 0.0 - d0.dot(pts[0]), mat: 0 })
+        let to = m.add_face(Face { n: end, d: end.dot(pts[pts.len() - 1]), mat: 0 })
+        for t in triangulate(flat, ids, [], 0.0)? {
+            m.tris.push(Tri { a: t.0, b: t.2, c: t.1, face: from })
+            m.tris.push(Tri { a: last + t.0, b: last + t.1, c: last + t.2, face: to })
+        }
+    }
+    for k in 0..layers {
+        let next = if closed && k + 1 == layers { 0 } else { (k + 1) * n }
+        for i in 0..segs {
+            let a = ids[i]
+            let b = ids[(i + 1) % segs]
+            m.add_quad(k * n + a, k * n + b, next + b, next + a)
+        }
+    }
+    m
+}
+
+/// A right-handed screw of outer radius `r` with the usual 60 degree thread, centered on the origin.
+pub fn thread(r: f64, pitch: f64, length: f64, segs: u64) -> Mesh fails { Error } {
+    let inner = r - 0.5413 * pitch
+    if inner < r * 0.2 { fail Error { msg: "thread 'pitch' is too large for its radius" } }
+    let turns = std.f64.ceil(length / pitch).to_u64() + 2
+    if segs * turns * 8 > MAX_TRIS { fail Error { msg: "thread would pass the limit of $MAX_TRIS triangles; use a larger pitch or fewer segs" } }
+    // One turn of the profile: root, flank, crest, flank. Column `j` stands j / segs of a pitch higher.
+    let profile = [p2(inner, 0.0), p2(inner, 0.25), p2(r, 0.5625), p2(r, 0.6875)]
+    let rows = turns * 4
+    let m = empty_mesh()
+    let low = 0.0 - pitch * (turns.to_f64() + 1.0) * 0.5
+    let start: Vec<u32> = []
+    for j in 0..segs {
+        let (sn, cs) = sin_cos_deg(360.0 * j.to_f64() / segs.to_f64())
+        start.push(m.verts.len().to_u32())
+        // The first column also ends the last segment, one turn higher.
+        for q in 0..(if j == 0 { rows + 5 } else { rows + 1 }) {
+            let p = profile[q % 4]
+            m.verts.push(v3(p.x * cs, p.x * sn, low + pitch * ((q / 4).to_f64() + p.y + j.to_f64() / segs.to_f64())))
+        }
+    }
+    for j in 0..segs {
+        let a = start[j]
+        let b = if j + 1 < segs { start[j + 1] } else { start[0] + 4 }
+        for q in 0..rows.to_u32() { m.add_quad(a + q, b + q, b + q + 1, a + q + 1) }
+    }
+    // Both ends close in a fan from the axis; they are cut off below.
+    for top in [false, true] {
+        let row = if top { rows.to_u32() } else { 0 }
+        let rim = [start[j] + row for j in 0..segs]
+        for q in 0..4 { rim.push(start[0] + row + 4 - q.to_u32()) }
+        let hub = m.verts.len().to_u32()
+        m.verts.push(v3(0.0, 0.0, low + pitch * (if top { turns.to_f64() + 0.5 } else { 0.5 })))
+        for i in 0..rim.len() {
+            let a = rim[i]
+            let b = rim[(i + 1) % rim.len()]
+            if top { m.add_quad(hub, a, b, hub) } else { m.add_quad(hub, b, a, hub) }
+        }
+    }
+    boolean(m, cone(r * 1.5, r * 1.5, length, 8)?, .Intersect)?
+}
+
+/// The convex solid behind all `planes`, each given by its outward normal and distance.
+priv fn behind(planes: Vec<Face>, mats: Vec<Material>, box: Bounds, what: str) -> Mesh fails { Error } {
+    let size = box.hi.sub(box.lo).len()
+    let pieces = Pieces {}
+    for i in 0..planes.len() {
+        let f = planes[i]
+        // Start from a big square on the plane and cut away what lies in front of the others.
+        let u = (if std.f64.abs(f.n.z) < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) }).cross(f.n).unit()
+        let w = f.n.cross(u)
+        let mid = box.lo.add(box.hi).mul(0.5)
+        mid = mid.add(f.n.mul(f.d - f.n.dot(mid)))
+        let left: Vec<V3> = []
+        for k in [(-1.0f64, -1.0f64), (1.0f64, -1.0f64), (1.0f64, 1.0f64), (-1.0f64, 1.0f64)] { left.push(mid.add(u.mul(k.0 * size * 2.0)).add(w.mul(k.1 * size * 2.0))) }
+        for j in 0..planes.len() {
+            let g = planes[j]
+            if left.is_empty() { break }
+            if j == i || !std.slice.any(left, { p => g.n.dot(p) > g.d }) { continue }
+            left = split(left, g.n, g.d, size * 1e-10).0
+        }
+        if left.len() >= 3 { pieces.add(left, i.to_u32()) }
+    }
+    if pieces.len() < 4 { fail Error { msg: "$what leaves nothing" } }
+    let m = Mesh { mats: mats.clone() }
+    rebuild(pieces, planes.clone(), box, size, mut m)?
+    m.require_solid(what)?
+    m
+}
+
+const MAX_CONVEX: u64 = 1500
+
+/// One plane per flat face of a convex solid.
+priv fn Mesh.convex_planes(m: Mesh, what: str) -> Vec<Face> fails { Error } {
+    let box = Bounds.of(m.verts)
+    let tol = box.hi.sub(box.lo).len() * 1e-7
+    let planes: Vec<Face> = []
+    let used: Vec<bool> = Vec.filled(m.faces.len(), false)
+    for t in m.tris {
+        if used[t.face.to_u64()] { continue }
+        used[t.face.to_u64()] = true
+        let f = m.faces[t.face.to_u64()]
+        if std.slice.any(planes, { g => g.n.sub(f.n).len() < 1e-9 && std.f64.abs(g.d - f.d) <= tol }) { continue }
+        for p in m.verts {
+            if f.n.dot(p) > f.d + tol { fail Error { msg: "$what works on convex solids only (no dents, holes or inside corners); use it before cut and add" } }
+        }
+        planes.push(f)
+        if planes.len() > MAX_CONVEX { fail Error { msg: "$what works on at most $MAX_CONVEX flat faces; use fewer segs" } }
+    }
+    planes
+}
+
+/// Hollows a convex solid, leaving walls `t` thick. The flat side that faces along `open` is left out.
+pub fn shell(m: Mesh, t: f64, open: Option<V3>) -> Mesh fails { Error } {
+    let planes = m.convex_planes("shell")?
+    let inside: Vec<Face> = []
+    for f in planes {
+        let through = if open is .Some(o) { f.n.dot(o) > 0.999 } else { false }
+        inside.push(Face { n: f.n, d: if through { f.d + t } else { f.d - t }, mat: f.mat })
+    }
+    let room = behind(inside, m.mats, Bounds.of(m.verts), "shell with walls this thick")?
+    boolean(m, room, .Cut)?
+}
+
+/// Cuts every sharp edge of a convex solid back by `r` on both sides; more steps make it rounder.
+pub fn bevel(m: Mesh, r: f64, steps: u64) -> Mesh fails { Error } {
+    let planes = m.convex_planes("bevel")?
+    let owner: Map<u64, u32> = Map.with_capacity(m.tris.len() * 3)
+    for t in m.tris {
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { owner.insert(edge_key(e.0, e.1), t.face) }
+    }
+    let count = planes.len()
+    for t in m.tris {
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            let f = m.faces[t.face.to_u64()]
+            let .Some(o) = owner.get_cloned(edge_key(e.1, e.0)) else { continue }
+            let g = m.faces[o.to_u64()]
+            // Each edge once; the small bends of round shapes are not edges.
+            if e.0 > e.1 || f.n.dot(g.n) > 0.94 { continue }
+            let p = m.verts[e.0.to_u64()]
+            // Both faces touch a circle whose center lies this far behind each of them.
+            let turn = std.f64.acos(std.f64.clamp(f.n.dot(g.n), -1.0, 1.0))
+            let radius = r / std.f64.tan(turn * 0.5)
+            let center = p.sub(f.n.add(g.n).mul(radius / (1.0 + f.n.dot(g.n))))
+            for k in 1..=steps {
+                let a = turn * k.to_f64() / (steps + 1).to_f64()
+                let n = f.n.mul(std.f64.sin(turn - a)).add(g.n.mul(std.f64.sin(a))).unit()
+                // A single flat joins the two points where the circle touches; several flats touch the circle.
+                let d = n.dot(center) + radius * (if steps == 1 { std.f64.cos(turn * 0.5) } else { 1.0 })
+                if !std.slice.any(planes, { q => q.n.sub(n).len() < 1e-9 && std.f64.abs(q.d - d) < r * 1e-9 }) { planes.push(Face { n, d, mat: f.mat }) }
+            }
+        }
+    }
+    if planes.len() == count { fail Error { msg: "bevel found no sharp edges" } }
+    if planes.len() > MAX_CONVEX * 2 { fail Error { msg: "bevel has too many edges here; use fewer segs or steps" } }
+    behind(planes, m.mats, Bounds.of(m.verts), "bevel this large")?
+}
+
+/// A cubic curve through `ys` at `xs`, sampled `pieces` times per gap. A `loose` curve rounds every bend;
+/// otherwise it never swings past the given values.
+priv fn through(xs: Vec<f64>, ys: Vec<f64>, pieces: u64, loose: bool) -> Vec<f64> {
+    let n = xs.len()
+    let rise = [(ys[i + 1] - ys[i]) / (xs[i + 1] - xs[i]) for i in 0..(n - 1)]
+    let slope: Vec<f64> = Vec.filled(n, 0.0)
+    slope[0] = rise[0]
+    slope[n - 1] = rise[n - 2]
+    for i in 1..(n - 1) {
+        let a = rise[i - 1]
+        let b = rise[i]
+        let ha = xs[i] - xs[i - 1]
+        let hb = xs[i + 1] - xs[i]
+        if loose {
+            slope[i] = (a * hb + b * ha) / (ha + hb)
+            continue
+        }
+        if a * b <= 0.0 { continue }
+        slope[i] = 3.0 * (ha + hb) / ((2.0 * hb + ha) / a + (hb + 2.0 * ha) / b)
+    }
+    let out: Vec<f64> = []
+    for i in 0..(n - 1) {
+        let h = xs[i + 1] - xs[i]
+        for k in 0..pieces {
+            let t = k.to_f64() / pieces.to_f64()
+            let u = 1.0 - t
+            out.push(u * u * (1.0 + 2.0 * t) * ys[i] + t * t * (3.0 - 2.0 * t) * ys[i + 1] + h * t * u * (u * slope[i] - t * slope[i + 1]))
+        }
+    }
+    out.push(ys[n - 1])
+    out
+}
+
+/// Turns a closed `(radius, z)` profile around Z.
+pub fn revolve(profile: Vec<P2>, segs: u64) -> Mesh fails { Error } {
+    let ids = [i.to_u32() for i in 0..profile.len()]
+    for p in profile {
+        if p.x < 0.0 { fail Error { msg: "a revolve profile cannot have a negative radius" } }
+    }
+    if loop_area(profile, ids) < 0.0 { ids.reverse() }
+    check_outlines(profile, [ids.clone()])?
+    let m = empty_mesh()
+    // Points on the axis are one vertex; all others are a ring of `segs`.
+    let start: Vec<u32> = Vec.filled(profile.len(), 0)
+    for i in 0..profile.len() {
+        let p = profile[i]
+        start[i] = m.verts.len().to_u32()
+        if p.x == 0.0 {
+            m.verts.push(v3(0.0, 0.0, p.y))
+            continue
+        }
+        for s in 0..segs {
+            let (sn, cs) = sin_cos_deg(360.0 * s.to_f64() / segs.to_f64())
+            m.verts.push(v3(p.x * cs, p.x * sn, p.y))
+        }
+    }
+    for i in 0..ids.len() {
+        let ia = ids[i].to_u64()
+        let ib = ids[(i + 1) % ids.len()].to_u64()
+        let a = profile[ia]
+        let b = profile[ib]
+        if a.x == 0.0 && b.x == 0.0 { continue }
+        let flat = a.y == b.y
+        let cap: u32 = if flat {
+            let up = if b.x < a.x { 1.0 } else { -1.0 }
+            m.add_face(Face { n: v3(0.0, 0.0, up), d: up * a.y, mat: 0 })
+        } else { 0 }
+        for s in 0..segs {
+            let s0 = s.to_u32()
+            let s1 = ((s + 1) % segs).to_u32()
+            let a0 = start[ia] + (if a.x == 0.0 { 0 } else { s0 })
+            let a1 = start[ia] + (if a.x == 0.0 { 0 } else { s1 })
+            let b0 = start[ib] + (if b.x == 0.0 { 0 } else { s0 })
+            let b1 = start[ib] + (if b.x == 0.0 { 0 } else { s1 })
+            let third = if a0 == a1 { b1 } else { a1 }
+            let f = if flat { cap } else {
+                let q = if a0 == a1 { b0 } else { a0 }
+                m.add_face(if a0 == a1 {
+                    plane_of(m.verts[a0.to_u64()], m.verts[b1.to_u64()], m.verts[q.to_u64()])
+                } else {
+                    plane_of(m.verts[a0.to_u64()], m.verts[third.to_u64()], m.verts[(if b0 == b1 { b0 } else { b1 }).to_u64()])
+                })
+            }
+            if a0 != a1 { m.tris.push(Tri { a: a0, b: a1, c: b1, face: f }) }
+            if b0 != b1 { m.tris.push(Tri { a: a0, b: b1, c: b0, face: f }) }
+        }
+    }
+    m
+}
+
+/// A box centered on the origin; `round` gives all its edges and corners a radius.
+pub fn box(x: f64, y: f64, z: f64, round: f64) -> Mesh fails { Error } {
+    if round > 0.0 { return rounded_box(v3(x, y, z).mul(0.5), round)? }
+    let hx = x * 0.5
+    let hy = y * 0.5
+    extrude([p2(0.0 - hx, 0.0 - hy), p2(hx, 0.0 - hy), p2(hx, hy), p2(0.0 - hx, hy)], [], z * -0.5, z * 0.5, 0.0)?
+}
+
+priv fn rounded_box(half: V3, r: f64) -> Mesh fails { Error } {
+    if r * 2.0 >= std.f64.min(half.x, std.f64.min(half.y, half.z)) * 2.0 { fail Error { msg: "box 'round' must be less than half the shortest side" } }
+    let m = empty_mesh()
+    let q = ROUND_STEPS
+    let start: Vec<Vec<u32>> = []
+    // Rings from the bottom up: a quarter turn, the straight walls, another quarter turn.
+    for k in 0..(q * 2 + 2) {
+        let low = k <= q
+        let (s, c) = sin_cos_deg(90.0 * (if low { k } else { q * 2 + 1 - k }).to_f64() / q.to_f64())
+        let z = half.z - r + r * c
+        let ring: Vec<u32> = []
+        for corner in 0..4 {
+            let sx = if corner == 0 || corner == 3 { 1.0 } else { -1.0 }
+            let sy = if corner < 2 { 1.0 } else { -1.0 }
+            for j in 0..=q {
+                // The first and last rings have no corner arcs, only four points.
+                if s > 0.0 || j == 0 {
+                    let (sn, cs) = sin_cos_deg(90.0 * (corner.to_f64() + j.to_f64() / q.to_f64()))
+                    m.verts.push(v3(sx * (half.x - r) + r * s * cs, sy * (half.y - r) + r * s * sn, if low { 0.0 - z } else { z }))
+                }
+                ring.push((m.verts.len() - 1).to_u32())
+            }
+        }
+        start.push(ring)
+    }
+    let n = start[0].len()
+    for k in 0..(start.len() - 1) {
+        for i in 0..n {
+            let e = (i + 1) % n
+            m.add_quad(start[k][i], start[k][e], start[k + 1][e], start[k + 1][i])
+        }
+    }
+    let b = [start[0][i * (q + 1)] for i in 0..4]
+    let t = [start[start.len() - 1][i * (q + 1)] for i in 0..4]
+    m.add_quad(b[3], b[2], b[1], b[0])
+    m.add_quad(t[0], t[1], t[2], t[3])
+    m
+}
+
+/// A cylinder with rounded rims, centered on the origin.
+pub fn rounded_cyl(r: f64, h: f64, segs: u64, round: f64) -> Mesh fails { Error } {
+    if round >= r || round * 2.0 >= h { fail Error { msg: "cyl 'round' must be less than the radius and half the height" } }
+    let profile: Vec<P2> = [p2(0.0, h * -0.5)]
+    for k in 0..(ROUND_STEPS * 2 + 2) {
+        let low = k <= ROUND_STEPS
+        let (s, c) = sin_cos_deg(90.0 * (if low { k } else { ROUND_STEPS * 2 + 1 - k }).to_f64() / ROUND_STEPS.to_f64())
+        let z = h * 0.5 - round + round * c
+        profile.push(p2(r - round + round * s, if low { 0.0 - z } else { z }))
+    }
+    profile.push(p2(0.0, h * 0.5))
+    revolve(profile, segs)?
+}
+
+/// A cylinder, cone or frustum centered on the origin.
+pub fn cone(r0: f64, r1: f64, h: f64, segs: u64) -> Mesh fails { Error } {
+    let z = h * 0.5
+    let profile: Vec<P2> = [p2(0.0, 0.0 - z)]
+    if r0 > 0.0 { profile.push(p2(r0, 0.0 - z)) }
+    if r1 > 0.0 { profile.push(p2(r1, z)) }
+    profile.push(p2(0.0, z))
+    revolve(profile, segs)?
+}
+
+pub fn sphere(r: f64, segs: u64, rings: u64) -> Mesh fails { Error } {
+    let profile: Vec<P2> = [p2(0.0, 0.0 - r)]
+    for i in 1..rings {
+        let (s, c) = sin_cos_deg(180.0 * i.to_f64() / rings.to_f64())
+        profile.push(p2(r * s, 0.0 - r * c))
+    }
+    profile.push(p2(0.0, r))
+    revolve(profile, segs)?
+}

@@ -1,0 +1,93 @@
+namespace bloody3d
+
+priv fn turned(h: f64) -> Vec<P2> { [p2(0.0 - h, h), p2(h, h), p2(h, 0.0 - h), p2(0.0 - h, 0.0 - h)] }
+
+test "rounded edges keep the size and take off the right amount" {
+    let pi = std.f64.PI
+    let cube = box(2.0, 3.0, 4.0, 0.25)?
+    cube.require_solid("cube")?
+    let f = cube.facts()
+    assert f.hi.sub(v3(1.0, 1.5, 2.0)).len() < 1e-9 && f.lo.add(f.hi).len() < 1e-9
+    // A box grown by r: core, slabs, quarter cylinders and one sphere.
+    let r = 0.25
+    let a = 1.5
+    let b = 2.5
+    let c = 3.5
+    let want = a * b * c + 2.0 * r * (a * b + b * c + c * a) + pi * r * r * (a + b + c) + 4.0 / 3.0 * pi * r * r * r
+    assert f.volume < want && f.volume > want * 0.998
+    let can = rounded_cyl(1.0, 1.0, 128, 0.2)?
+    can.require_solid("can")?
+    assert can.facts().volume < pi && can.facts().volume > pi * 0.96
+    // One hole; the rounding goes into the material on both loops.
+    let frame = extrude(square(2.0), [square(1.0)], 0.0, 1.0, 0.1)?
+    frame.require_solid("frame")?
+    let g = frame.facts()
+    assert g.hi.sub(v3(2.0, 2.0, 1.0)).len() < 1e-9 && g.volume < 12.0 && g.volume > 11.8
+    assert (try extrude(square(2.0), [square(1.0)], 0.0, 3.0, 0.6)).is_err()
+    assert (try extrude(square(2.0), [], 0.0, 1.0, 0.5)).is_err()
+    assert (try box(1.0, 1.0, 1.0, 0.5)).is_err()
+}
+
+test "lofts are closed, exact between two sections and never bulge" {
+    let frustum = loft([(0.0, square(1.0)), (3.0, square(0.5))], 8)?
+    frustum.require_solid("frustum")?
+    assert std.f64.abs(frustum.facts().volume - 7.0) < 1e-9
+    let vase = loft([(0.0, square(1.0)), (1.0, square(2.0)), (2.0, square(2.0)), (5.0, square(0.5))], 8)?
+    vase.require_solid("vase")?
+    assert vase.facts().hi.sub(v3(2.0, 2.0, 5.0)).len() < 1e-9
+    assert std.f64.abs(loft([(3.0, square(0.5)), (0.0, square(1.0))], 8)?.facts().volume - 7.0) < 1e-9
+    // Sections drawn clockwise work as well.
+    loft([(0.0, turned(1.0)), (3.0, turned(0.5))], 8)?.require_solid("turned")?
+    assert (try loft([(0.0, turned(1.0)), (3.0, square(0.5))], 8)).is_err()
+    assert (try loft([(1.0, square(1.0)), (1.0, square(0.5))], 8)).is_err()
+    assert (try loft([(0.0, square(1.0))], 8)).is_err()
+    assert (try loft([(0.0, square(1.0)), (1.0, [p2(0.0, 0.0), p2(1.0, 0.0), p2(0.0, 1.0)])], 8)).is_err()
+}
+
+test "tubes are closed and follow their path" {
+    let bend: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 2.0), v3(2.0, 0.0, 2.0)]
+    let m = tube(bend, 0.25, 64, 1)?
+    m.require_solid("tube")?
+    let f = m.facts()
+    // The mitered corner adds as much outside as it takes inside.
+    let area = 32.0 * 0.0625 * std.f64.sin(std.f64.TAU / 64.0)
+    assert std.f64.abs(f.volume - 4.0 * area) < 1e-9 && std.f64.abs(f.hi.z - 2.25) < 1e-9
+    tube(bend, 0.25, 16, 8)?.require_solid("smooth tube")?
+    assert (try tube([v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 0.1), v3(2.0, 0.0, 0.1)], 0.5, 16, 1)).is_err()
+    assert (try tube([v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 1.0), v3(0.0, 0.0, 0.0)], 0.1, 16, 1)).is_err()
+    assert (try tube([v3(0.0, 0.0, 0.0)], 0.1, 16, 1)).is_err()
+}
+
+test "paint changes color and nothing else" {
+    let s = Scene.new()
+    s.eval("""
+        _a = sphere(1) | mat("red", color=(1, 0, 0))
+        a = _a | paint(box(0.4, 4, 4) | mat("white", color=(1, 1, 1)))
+        """)?
+    let m = s.parts()[0].mesh.clone()
+    m.require_solid("a")?
+    let f = m.facts()
+    let before = sphere(1.0, 32, 16)?.facts()
+    assert std.f64.abs(f.volume - before.volume) < 1e-6 && std.f64.abs(f.area - before.area) < 1e-6
+    assert m.mats.len() == 2
+    for t in m.tris {
+        let (a, b, c) = m.corners(t)
+        let x = std.f64.abs(a.x + b.x + c.x) / 3.0
+        assert (m.mats[m.faces[t.face.to_u64()].mat.to_u64()].name == "white") == (x < 0.2)
+    }
+    assert (try s.eval("a = sphere(1) | paint(box(0.4, 4, 4))")).is_err()
+}
+
+test "scripts can loft, round and coat" {
+    let s = Scene.new()
+    s.eval("""
+        a = loft([(0, oval(2, 2)), (1, oval(1, 1, power=4, y=0.2)), (2, oval(0.5, 0.5))], plane="yz") | mat("paint", coat=1)
+        b = cyl(1, 1, round=0.1) | cut(box(0.5, 0.5, 3, round=0.1))
+        c = extrude(oval(2, 1), 0, 1, round=0.1, plane="xz")
+        """)?
+    for p in s.parts() { p.mesh.require_solid(p.name)? }
+    assert s.parts()[0].mesh.mats[0].coat == 1.0
+    assert std.f64.abs(s.parts()[0].mesh.facts().hi.x - 2.0) < 1e-9
+    assert (try s.eval("a = loft([(0, 1)])")).is_err()
+    assert (try s.eval("a = oval(1, 1, power=0.5)")).is_err()
+}

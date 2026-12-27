@@ -1,0 +1,83 @@
+namespace bloody3d
+
+test "the window finds models, opens the newest, and follows changes and mistakes" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.with_prefix("b3ddesk")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let root = t.join("p")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/.git"))?
+        for f in ["b.b3d", "sub/a.b3d", "sub/.git/c.b3d", "note.txt"] { std.sys.Fs.write_atomic(std.path.join(root, f), "a = box(1, 1, 1)\nb = box(1, 1, 4, at=(3, 0, 0))")? }
+        // Written in the same instant, so the order is set here: file times are too coarse to tell.
+        std.sys.Fs.set_times(std.path.join(root, "b.b3d"), .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000_000_000_000 } })?
+        std.sys.Fs.set_times(std.path.join(root, "sub/a.b3d"), .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_001_000_000_000 } })?
+        let s = Desk.new(root)
+        // The one written last comes first.
+        let want: Vec<str> = ["sub/a.b3d", "b.b3d"]
+        assert s.files == want
+        let (folder, name) = split_path(std.sys.Fs.resolve(std.path.join(root, "b.b3d"))?)
+        assert folder == std.sys.Fs.resolve(root)? && name == "b.b3d"
+        s.act(.Open(0))
+        assert s.open == "sub/a.b3d"
+        s.load()
+        assert s.model.names.len() == 2 && s.live.error.is_empty()
+
+        // Hiding a part, turning, sliding and zooming each change the picture; Fit puts it back.
+        s.act(.Look(0.0, 0.0))
+        assert !s.step(18_000_000_000_000_000_000)
+        let (w, h) = s.paint()
+        let first = s.frame.clone()
+        assert first.len() == w * h * 4
+        for a in [Act.Flip(0), Act.Turn(40.0, 10.0), Act.Zoom(1.5)] {
+            s.act(a)
+            s.act(.Settle)
+            s.paint()
+            assert s.frame != first
+        }
+        s.act(.Grab(10.0, 10.0, true))
+        s.act(.Move(60.0, 10.0))
+        s.act(.Drop)
+        s.act(.Flip(0))
+        s.paint()
+            assert s.frame != first
+        s.act(.Look(0.0, 0.0))
+        assert !s.step(18_000_000_000_000_000_000)
+        s.paint()
+        assert s.frame == first
+        // On a sharp screen a rough picture, drawn while the model moves, is smaller and reuses the same bytes.
+        s.resize(ui.WindowInfo { w: 900.0, h: 640.0, scale: 2.0 })
+        let (fw, fh) = s.paint()
+        s.act(.Grab(10.0, 10.0, false))
+        s.act(.Move(12.0, 10.0))
+        let (rw, rh) = s.paint()
+        assert rw * 2 == fw && rw * rh * 4 < s.frame.len()
+        s.act(.Drop)
+        assert s.paint() == (fw, fh)
+        // Zoom stops before the model is lost.
+        for _ in 0..200 { s.act(.Zoom(0.5)) }
+        let small = s.scale
+        s.act(.Zoom(0.5))
+        assert s.scale == small && small > 0.0
+
+        // A mistake in the script keeps the last good model; the next good one replaces it.
+        std.sys.Fs.write_atomic(std.path.join(root, "sub/a.b3d"), "a = box(1, 1)")?
+        s.load()
+        assert s.model.names.len() == 2 && s.live.error.contains("line 1")
+        std.sys.Fs.write_atomic(std.path.join(root, "sub/a.b3d"), "a = box(1, 1, 1)")?
+        s.load()
+        assert s.model.names.len() == 1 && s.live.error.is_empty() && s.hidden.len() == 1
+        // A model that grows is fitted again, unless the person has zoomed.
+        s.act(.Look(32.0, 30.0))
+        assert !s.step(18_000_000_000_000_000_000)
+        for zoomed in [false, true] {
+            if zoomed { s.act(.Zoom(1.2)) }
+            let before = s.scale
+            std.sys.Fs.write_atomic(std.path.join(root, "sub/a.b3d"), if zoomed { "a = box(9, 9, 9)" } else { "a = box(3, 3, 3)" })?
+            s.load()
+            assert (s.scale == before) == zoomed
+        }
+    }
+}
+
+test "names in the window read well" {
+    assert title_of("examples/racing_car.b3d") == "Racing car" && title_of("X1.b3d") == "X1" && title_of("a/.b3d") == "Untitled"
+}

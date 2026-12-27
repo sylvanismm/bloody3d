@@ -1,0 +1,5 @@
+# Built with: blood build --release -o bloody3d.exe
+*.exe
+/bloody3d
+# Pictures and models that the program writes
+/out/

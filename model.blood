@@ -1,0 +1,70 @@
+/// The parts packed small for drawing, in previews and in the window.
+namespace bloody3d
+
+/// Every part's triangles in 32-bit numbers, about 30 bytes each: three point numbers, a material
+/// and three packed normals. Points are kept from the middle of the model, for precision.
+pub struct Model {
+    pub names: Vec<str> = []
+    /// Where each part's points and triangles start, with one more entry after the last part.
+    pub first_point: Vec<u32> = []
+    pub first_tri: Vec<u32> = []
+    pub origin: V3 = v3(0.0, 0.0, 0.0)
+    /// x, y and z of each point, from `origin`.
+    pub points: Vec<f32> = []
+    /// Three point numbers for each triangle.
+    pub corners: Vec<u32> = []
+    /// Each triangle's material in `mats`, whose first entry is unused.
+    pub looks: Vec<u16> = []
+    /// Three packed normals for each triangle.
+    pub normals: Vec<u32> = []
+    pub mats: Vec<Material> = []
+}
+
+pub fn Model.of(parts: Vec<Part>) -> Model {
+    let inf = std.f64.INFINITY
+    let box = Bounds { lo: v3(inf, inf, inf), hi: v3(0.0 - inf, 0.0 - inf, 0.0 - inf) }
+    let points: u64 = 0
+    let tris: u64 = 0
+    for p in parts {
+        let b = Bounds.of(p.mesh.verts)
+        box = Bounds { lo: box.lo.min(b.lo), hi: box.hi.max(b.hi) }
+        points += p.mesh.verts.len()
+        tris += p.mesh.tris.len()
+    }
+    let o = if parts.is_empty() { v3(0.0, 0.0, 0.0) } else { box.lo.add(box.hi).mul(0.5) }
+    let m = Model { origin: o, points: Vec.with_capacity(points * 3), corners: Vec.with_capacity(tris * 3), looks: Vec.with_capacity(tris), normals: Vec.with_capacity(tris * 3), mats: [Material {}] }
+    for p in parts {
+        let base = (m.points.len() / 3).to_u32()
+        let mat0 = m.mats.len()
+        m.names.push(p.name.clone())
+        m.first_point.push(base)
+        m.first_tri.push((m.looks.len()).to_u32())
+        for x in p.mesh.mats { m.mats.push(x.clone()) }
+        for v in p.mesh.verts {
+            m.points.push((v.x - o.x).to_f32())
+            m.points.push((v.y - o.y).to_f32())
+            m.points.push((v.z - o.z).to_f32())
+        }
+        let normals = p.mesh.corner_normals()
+        for i in 0..p.mesh.tris.len() {
+            let t = p.mesh.tris[i]
+            m.corners.push(base + t.a)
+            m.corners.push(base + t.b)
+            m.corners.push(base + t.c)
+            // shortcut: 65,535 materials at most; a model with more draws the rest in the last one.
+            m.looks.push(std.num.min(mat0 + p.mesh.faces[t.face.to_u64()].mat.to_u64(), 65535).to_u16())
+            for k in 0..3 { m.normals.push(pack_normal(normals[i * 3 + k])) }
+        }
+    }
+    m.first_point.push((m.points.len() / 3).to_u32())
+    m.first_tri.push((m.looks.len()).to_u32())
+    m
+}
+
+pub fn Model.tri_count(m: Model) -> u64 { m.looks.len() }
+
+/// Point `i` from the middle of the model.
+@inline
+pub fn Model.at(m: Model, i: u64) -> V3 { v3(m.points[i * 3].to_f64(), m.points[i * 3 + 1].to_f64(), m.points[i * 3 + 2].to_f64()) }
+
+pub fn Model.is_glass(m: Model, tri: u64) -> bool { m.mats[m.looks[tri].to_u64()].glass > 0.3 }

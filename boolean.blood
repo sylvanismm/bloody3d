@@ -1,0 +1,792 @@
+/// Union, difference and intersection of solids.
+///
+/// 1. Split each triangle by the planes of the triangles it really meets in the other solid.
+/// 2. Keep or drop each piece by where its middle lies: inside, outside or on the other surface.
+/// 3. Weld corners, give long edges the corners that lie on them, and cancel edges shared by
+///    pieces of the same plane, so only the outline of every flat region is left.
+/// 4. Triangulate the outlines again and refuse the result unless it is a closed solid.
+namespace bloody3d
+
+@derive(Copy, Eq)
+pub enum Op {
+    Add
+    Cut
+    Intersect
+    /// Keeps the shape of `a` and gives the surface inside `b` the material of `b`.
+    Paint
+}
+
+@derive(Copy, Eq)
+priv enum Side { Inside, Outside, OnSame, OnOpposite }
+
+/// A kept convex piece; `plane` indexes the merged plane list.
+/// Pieces of surface kept for the result, each on a plane: their corners share one list, so a
+/// piece costs no list of its own. Piece `k`'s corners are `pts[starts[k]..starts[k + 1]]`.
+pub struct Pieces { pub pts: Vec<V3> = [], pub starts: Vec<u32> = [0], pub planes: Vec<u32> = [] }
+
+/// Adds a piece, its corners in the order given, or the other way round when `backward`.
+pub fn Pieces.add(mut s: Pieces, pts: [V3], plane: u32, backward: bool = false) {
+    for i in 0..pts.len() { s.pts.push(pts[if backward { pts.len() - 1 - i } else { i }]) }
+    s.starts.push(s.pts.len().to_u32())
+    s.planes.push(plane)
+}
+
+pub fn Pieces.len(s: Pieces) -> u64 { s.planes.len() }
+
+pub fn boolean(a: Mesh, b: Mesh, op: Op) -> Mesh fails { Error } {
+    let what = match op {
+        .Add => "add"
+        .Cut => "cut"
+        .Intersect => "intersect"
+        .Paint => "paint"
+    }
+    let ba = Bounds.of(a.verts)
+    let bb = Bounds.of(b.verts)
+    let whole = Bounds { lo: ba.lo.min(bb.lo), hi: ba.hi.max(bb.hi) }
+    let size = whole.hi.sub(whole.lo).len()
+    let eps = size * 1e-10
+    if !ba.overlaps(bb, eps) {
+        match op {
+            .Add => {
+                let m = a.clone()
+                m.append(b)
+                return m
+            }
+            .Cut => return a.clone()
+            .Intersect => fail Error { msg: "intersect left nothing behind (the shapes do not overlap)" }
+            .Paint => fail Error { msg: "paint reaches nothing (the shapes do not overlap)" }
+        }
+    }
+    // Faces cut by a tool without its own material keep the material of the part.
+    let out = Mesh { mats: a.mats.clone() }
+    let first = a.faces[a.tris[0].face.to_u64()].mat
+    let mats_b = [if m.name.is_empty() { first } else { material_index(mut out.mats, m) } for m in b.mats]
+    let mats_a = [i.to_u32() for i in 0..a.mats.len()]
+    let planes = PlaneSet { tol: size * 1e-8, faces: [], buckets: Map.new() }
+    let pieces = Pieces {}
+    let painted = collect(a, b, bb, eps, op, false, mats_a, mats_b[0], mut planes, mut pieces)
+    if op == .Paint {
+        if !painted { fail Error { msg: "paint reaches no surface" } }
+    } else {
+        let _ = collect(b, a, ba, eps, op, true, mats_b, 0, mut planes, mut pieces)
+    }
+    if pieces.len() == 0 { fail Error { msg: "$what left nothing behind" } }
+    rebuild(pieces, move planes.faces, whole, size, mut out) catch { Error { msg } => fail Error { msg: "$what: $msg; shift or resize one shape slightly" } }
+    out.require_solid(what)?
+    out
+}
+
+// ---- Splitting ----
+
+/// Distance of the triangle's three corners from a plane.
+priv fn heights(f: Face, t: (V3, V3, V3)) -> [f64; 3] { [f.n.dot(t.0) - f.d, f.n.dot(t.1) - f.d, f.n.dot(t.2) - f.d] }
+
+/// Cuts a convex polygon by the plane `n . p = d` into its part below and its part above.
+pub fn split(pts: Vec<V3>, n: V3, d: f64, eps: f64) -> (Vec<V3>, Vec<V3>) {
+    let below: Vec<V3> = []
+    let above: Vec<V3> = []
+    let any_below = false
+    let any_above = false
+    for p in pts {
+        let h = n.dot(p) - d
+        if h > eps { any_above = true }
+        if h < 0.0 - eps { any_below = true }
+    }
+    if !any_above { return (pts.clone(), []) }
+    if !any_below { return ([], pts.clone()) }
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let q = pts[(i + 1) % pts.len()]
+        let hp = n.dot(p) - d
+        let hq = n.dot(q) - d
+        if hp <= eps { below.push(p) }
+        if hp >= 0.0 - eps { above.push(p) }
+        if (hp > eps && hq < 0.0 - eps) || (hp < 0.0 - eps && hq > eps) {
+            let c = p.add(q.sub(p).mul(hp / (hp - hq)))
+            below.push(c)
+            above.push(c)
+        }
+    }
+    (below, above)
+}
+
+/// Whether the segment `s0 s1`, which lies in the polygon's plane, reaches into the polygon.
+priv fn reaches(pts: Vec<V3>, n: V3, s0: V3, s1: V3, eps: f64) -> bool {
+    let t0 = 0.0
+    let t1 = 1.0
+    for i in 0..pts.len() {
+        let p = pts[i]
+        let inward = n.cross(pts[(i + 1) % pts.len()].sub(p)).unit()
+        let h0 = inward.dot(s0.sub(p)) + eps
+        let h1 = inward.dot(s1.sub(p)) + eps
+        if h0 < 0.0 && h1 < 0.0 { return false }
+        if h0 < 0.0 { t0 = std.f64.max(t0, h0 / (h0 - h1)) }
+        if h1 < 0.0 { t1 = std.f64.min(t1, h0 / (h0 - h1)) }
+    }
+    t0 <= t1
+}
+
+/// Splits every triangle of `m` against `other` and keeps the pieces that belong in the result.
+/// Painting also returns whether any piece got the material `paint`.
+priv fn collect(m: Mesh, other: Mesh, reach: Bounds, eps: f64, op: Op, is_tool: bool, mats: Vec<u32>, paint: u32, mut planes: PlaneSet, mut pieces: Pieces) -> bool {
+    let tree = Tree.build(other)
+    let near: Vec<u32> = []
+    let flip = is_tool && op == .Cut
+    let plane_ids: Vec<u32> = Vec.with_capacity(m.faces.len())
+    for f in m.faces {
+        let k = if flip { -1.0 } else { 1.0 }
+        plane_ids.push(planes.index(Face { n: f.n.mul(k), d: f.d * k, mat: mats[f.mat.to_u64()] }))
+    }
+    let painted = false
+    // Only triangles near the other solid get a record of their splitting; `cut_of` finds it.
+    let cuts: Vec<Shards> = []
+    let cut_of: Vec<u32> = Vec.filled(m.tris.len(), NONE)
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let (a, b, c) = m.corners(t)
+        let f = m.faces[t.face.to_u64()]
+        let box = Bounds { lo: a.min(b).min(c), hi: a.max(b).max(c) }
+        if !box.overlaps(reach, eps) { continue }
+        tree.overlapping(box, eps, mut near)
+        if near.len() == 0 { continue }
+        let cut = Shards { frags: [], boxes: [], flush: [], met: false }
+        cut.add([a, b, c])
+        for j in near { split_by(mut cut, f, other, j.to_u64(), tree.boxes[j.to_u64()], eps) }
+        // One the other surface never meets stays whole, like those far away.
+        if cut.met {
+            cut_of[i] = cuts.len().to_u32()
+            cuts.push(cut)
+        }
+    }
+    let patch = untouched_patches(m, cut_of)
+    let sides: Vec<Option<Side>> = Vec.filled(m.tris.len(), .None)
+    let whole: Vec<Vec<V3>> = [[]]
+    let none: Vec<u64> = []
+    for i in 0..m.tris.len() {
+        let t = m.tris[i]
+        let f = m.faces[t.face.to_u64()]
+        let met = cut_of[i] != NONE
+        if !met {
+            let (a, b, c) = m.corners(t)
+            whole[0] = [a, b, c]
+        }
+        let frags = if met { cuts[cut_of[i].to_u64()].frags.view_of() } else { whole.view_of() }
+        let flush = if met { cuts[cut_of[i].to_u64()].flush.view_of() } else { none.view_of() }
+        for frag in frags {
+            let known: Option<Side> = if met { .None } else { sides[patch[i]] }
+            let side = known ?? locate(frag, f, other, tree, reach, flush, eps)
+            if !met { sides[patch[i]] = .Some(side) }
+            let keep = match op {
+                .Add => side == .Outside || (side == .OnSame && !is_tool)
+                .Intersect => side == .Inside || (side == .OnSame && !is_tool)
+                .Cut => if is_tool { side == .Inside } else { side == .Outside || side == .OnOpposite }
+                .Paint => true
+            }
+            if !keep { continue }
+            let plane = plane_ids[t.face.to_u64()]
+            if op == .Paint && (side == .Inside || side == .OnSame) {
+                plane = planes.index(Face { n: f.n, d: f.d, mat: paint })
+                painted = true
+            }
+            pieces.add(frag, plane, flip)
+        }
+        if met { cuts[cut_of[i].to_u64()].frags = [] }
+    }
+    painted
+}
+
+/// One triangle after splitting: its pieces (once `met`) with their bounds, the flush triangles of the other solid, and
+/// whether the other surface meets it at all.
+priv struct Shards { frags: Vec<Vec<V3>>, boxes: Vec<Bounds>, flush: Vec<u64>, met: bool }
+
+priv fn Shards.add(mut s: Shards, move pts: Vec<V3>) {
+    s.boxes.push(Bounds.of(pts))
+    s.frags.push(pts)
+}
+
+priv fn Shards.set(mut s: Shards, i: u64, move pts: Vec<V3>) {
+    s.boxes[i] = Bounds.of(pts)
+    s.frags[i] = pts
+}
+
+priv fn root_of(mut up: Vec<u64>, i: u64) -> u64 {
+    let r = i
+    while up[r] != r {
+        up[r] = up[up[r]]
+        r = up[r]
+    }
+    r
+}
+
+/// Groups neighboring triangles that the other surface never meets. A whole group lies on one
+/// side, so one inside test answers for all of it.
+/// A triangle is met when its entry in `cut_of` is not `NONE`.
+priv fn untouched_patches(m: Mesh, cut_of: Vec<u32>) -> Vec<u64> {
+    let up = [i for i in 0..m.tris.len()]
+    // Each side of an untouched triangle, under the same key from both triangles that share it;
+    // sorted, the two sit next to each other. Smaller than a map, and no slower.
+    let sides: Vec<(u64, u32)> = Vec.with_capacity(m.tris.len() * 3)
+    for i in 0..m.tris.len() {
+        if cut_of[i] != NONE { continue }
+        let t = m.tris[i]
+        for e in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] { sides.push((edge_key(std.num.min(e.0, e.1), std.num.max(e.0, e.1)), i.to_u32())) }
+    }
+    sides.sort_unstable()
+    for k in 1..sides.len() {
+        if sides[k].0 != sides[k - 1].0 { continue }
+        let a = root_of(mut up, sides[k].1.to_u64())
+        let b = root_of(mut up, sides[k - 1].1.to_u64())
+        up[a] = b
+    }
+    [root_of(mut up, i) for i in 0..m.tris.len()]
+}
+
+priv fn split_by(mut cut: Shards, f: Face, other: Mesh, j: u64, box: Bounds, eps: f64) {
+    let t = other.tris[j]
+    let c = other.corners(t)
+    let corner = [c.0, c.1, c.2]
+    let h = heights(f, c)
+    let on: u64 = 0
+    let above = false
+    let below = false
+    for x in h {
+        if x > eps { above = true } else if x < 0.0 - eps { below = true } else { on += 1 }
+    }
+    // New pieces go to the end of the list; most triangles leave most pieces alone.
+    let count = cut.frags.len()
+    if on == 3 {
+        // Same plane: cut along the other triangle's three sides.
+        cut.flush.push(j)
+        cut.met = true
+        let n = other.faces[t.face.to_u64()].n
+        for i in 0..count {
+            if !cut.boxes[i].overlaps(box, eps) { continue }
+            for k in 0..3 {
+                let side = corner[(k + 1) % 3].sub(corner[k]).cross(n).unit()
+                let (inner, outer) = split(cut.frags[i], side, side.dot(corner[k]), eps)
+                // Nothing is left on the inner side: this piece lies next to the triangle.
+                if inner.is_empty() { break }
+                if !outer.is_empty() { cut.add(outer) }
+                cut.set(i, inner)
+            }
+        }
+        return
+    }
+    if !(above && below) && on < 2 { return }
+    // The other triangle meets this plane along one segment.
+    let ends: Vec<V3> = []
+    for k in 0..3 {
+        let k2 = (k + 1) % 3
+        if std.f64.abs(h[k]) <= eps {
+            ends.push(corner[k])
+        } else if std.f64.abs(h[k2]) > eps && (h[k] > 0.0) != (h[k2] > 0.0) {
+            ends.push(corner[k].add(corner[k2].sub(corner[k]).mul(h[k] / (h[k] - h[k2]))))
+        }
+    }
+    if ends.len() < 2 { return }
+    let g = other.faces[t.face.to_u64()]
+    let seg = Bounds { lo: ends[0].min(ends[1]), hi: ends[0].max(ends[1]) }
+    for i in 0..count {
+        if !cut.boxes[i].overlaps(seg, eps) || !reaches(cut.frags[i], f.n, ends[0], ends[1], eps) { continue }
+        cut.met = true
+        let (lower, upper) = split(cut.frags[i], g.n, g.d, eps)
+        if lower.is_empty() || upper.is_empty() { continue }
+        cut.set(i, lower)
+        cut.add(upper)
+    }
+}
+
+// ---- Inside or outside ----
+
+priv fn locate(frag: [V3], f: Face, other: Mesh, tree: Tree, reach: Bounds, flush: [u64], eps: f64) -> Side {
+    let mid = v3(0.0, 0.0, 0.0)
+    for p in frag { mid = mid.add(p) }
+    mid = mid.mul(1.0 / frag.len().to_f64())
+    for j in flush {
+        let t = other.tris[j]
+        let (a, b, c) = other.corners(t)
+        let n = other.faces[t.face.to_u64()].n
+        let within = true
+        for e in [(a, b), (b, c), (c, a)] {
+            if e.1.sub(e.0).cross(n).unit().dot(mid.sub(e.0)) > eps { within = false }
+        }
+        if within { return if n.dot(f.n) > 0.0 { .OnSame } else { .OnOpposite } }
+    }
+    if !(Bounds { lo: mid, hi: mid }).overlaps(reach, 0.0) { return .Outside }
+    if tree.winding(other, mid) > 0.5 { .Inside } else { .Outside }
+}
+
+// ---- Finding triangles quickly ----
+
+/// Triangles `order[first..first + count]`, or two child nodes at `first` when `count` is 0.
+/// `area` adds up their area vectors around `mid`; no corner is farther from `mid` than `far`.
+@derive(Copy)
+priv struct Branch { box: Bounds, first: u32, count: u32, area: V3, mid: V3, far: f64 }
+
+priv struct Tree { boxes: Vec<Bounds>, order: Vec<u32>, nodes: Vec<Branch> }
+
+priv fn Tree.build(m: Mesh) -> Tree {
+    let n = m.tris.len()
+    let boxes: Vec<Bounds> = Vec.with_capacity(n)
+    for t in m.tris {
+        let (a, b, c) = m.corners(t)
+        boxes.push(Bounds { lo: a.min(b).min(c), hi: a.max(b).max(c) })
+    }
+    let order = [i.to_u32() for i in 0..n]
+    let zero = v3(0.0, 0.0, 0.0)
+    let nodes: Vec<Branch> = [Branch { box: Bounds { lo: zero, hi: zero }, first: 0, count: 0, area: zero, mid: zero, far: 0.0 }]
+    let todo: Vec<(u64, u64, u64)> = [(0u64, 0u64, n)]
+    while todo.len() > 0 {
+        let (at, from, to) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let box = boxes[order[from].to_u64()]
+        let area = zero
+        let mid = zero
+        let total = 0.0
+        for k in from..to {
+            let i = order[k].to_u64()
+            box = Bounds { lo: box.lo.min(boxes[i].lo), hi: box.hi.max(boxes[i].hi) }
+            let (a, b, c) = m.corners(m.tris[i])
+            let n = b.sub(a).cross(c.sub(a)).mul(0.5)
+            let w = n.len()
+            area = area.add(n)
+            mid = mid.add(a.add(b).add(c).mul(w / 3.0))
+            total += w
+        }
+        mid = if total > 0.0 { mid.mul(1.0 / total) } else { box.lo.add(box.hi).mul(0.5) }
+        let far = mid.sub(box.lo).max(box.hi.sub(mid)).len()
+        let node = Branch { box, first: from.to_u32(), count: (to - from).to_u32(), area, mid, far }
+        if to - from <= 4 {
+            nodes[at] = node
+            continue
+        }
+        // Halve the longest side; when that separates nothing, halve the list.
+        let d = box.hi.sub(box.lo)
+        let axis = if d.x >= d.y && d.x >= d.z { v3(1.0, 0.0, 0.0) } else if d.y >= d.z { v3(0.0, 1.0, 0.0) } else { v3(0.0, 0.0, 1.0) }
+        let at_half = box.lo.add(box.hi).dot(axis)
+        let half = from
+        for k in from..to {
+            let i = order[k]
+            let b = boxes[i.to_u64()]
+            if b.lo.add(b.hi).dot(axis) < at_half {
+                order[k] = order[half]
+                order[half] = i
+                half += 1
+            }
+        }
+        if half == from || half == to { half = (from + to) / 2 }
+        let kids = nodes.len()
+        nodes[at] = Branch { first: kids.to_u32(), count: 0, ..node }
+        nodes.push(node)
+        nodes.push(node)
+        todo.push((kids, from, half))
+        todo.push((kids + 1, half, to))
+    }
+    Tree { boxes, order, nodes }
+}
+
+/// Lists the triangles whose boxes meet `box`, in rising order.
+priv fn Tree.overlapping(t: Tree, box: Bounds, pad: f64, mut out: Vec<u32>) {
+    out.clear()
+    let todo: Vec<u32> = [0]
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let n = t.nodes[at.to_u64()]
+        if !box.overlaps(n.box, pad) { continue }
+        if n.count == 0 {
+            todo.push(n.first)
+            todo.push(n.first + 1)
+            continue
+        }
+        for k in n.first..(n.first + n.count) {
+            let i = t.order[k.to_u64()]
+            if box.overlaps(t.boxes[i.to_u64()], pad) { out.push(i) }
+        }
+    }
+    out.sort()
+}
+
+/// How many times the solid wraps around `p`: 1 inside, 0 outside. Far groups of triangles count
+/// as one; that is off by a few hundredths at most, and callers only compare with a half.
+priv fn Tree.winding(t: Tree, m: Mesh, p: V3) -> f64 {
+    let sum = 0.0
+    let todo: Vec<u32> = [0]
+    while todo.len() > 0 {
+        let at = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let n = t.nodes[at.to_u64()]
+        let d = n.mid.sub(p)
+        let dist = d.len()
+        if dist > n.far * 2.0 {
+            sum += n.area.dot(d) / (2.0 * dist * dist * dist)
+            continue
+        }
+        if n.count == 0 {
+            todo.push(n.first)
+            todo.push(n.first + 1)
+            continue
+        }
+        for k in n.first..(n.first + n.count) {
+            let (a0, b0, c0) = m.corners(m.tris[t.order[k.to_u64()].to_u64()])
+            let a = a0.sub(p)
+            let b = b0.sub(p)
+            let c = c0.sub(p)
+            let la = a.len()
+            let lb = b.len()
+            let lc = c.len()
+            sum += std.f64.atan2(a.dot(b.cross(c)), la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb)
+        }
+    }
+    sum / std.f64.TAU
+}
+
+// ---- Planes shared by many pieces ----
+
+/// Planes found so far, grouped by direction: each bucket holds its first and last plane, and
+/// `next` leads from one plane of a bucket to the next, in the order they were added.
+priv struct PlaneSet { tol: f64, faces: Vec<Face>, buckets: Map<i64, (u32, u32)>, next: Vec<u32> = [] }
+
+/// Finds or adds a plane, so flush faces of both solids become one region.
+priv fn PlaneSet.index(mut s: PlaneSet, f: Face) -> u32 {
+    let key = std.f64.floor(f.n.x * 500.0).to_i64() * 1000003 + std.f64.floor(f.n.y * 500.0).to_i64()
+    for dx in [-1000003i64, 0i64, 1000003i64] {
+        for dy in [-1i64, 0i64, 1i64] {
+            let i = if s.buckets.get_cloned(key + dx + dy) is .Some(ends) { ends.0 } else { NONE }
+            while i != NONE {
+                let g = s.faces[i.to_u64()]
+                if g.mat == f.mat && std.f64.abs(g.d - f.d) <= s.tol && g.n.sub(f.n).len() <= 1e-7 { return i }
+                i = s.next[i.to_u64()]
+            }
+        }
+    }
+    let i = s.faces.len().to_u32()
+    s.faces.push(f)
+    s.next.push(NONE)
+    if s.buckets.get_cloned(key) is .Some(ends) {
+        s.next[ends.1.to_u64()] = i
+        s.buckets.insert(key, (ends.0, i))
+    } else { s.buckets.insert(key, (i, i)) }
+    i
+}
+
+// ---- Putting the pieces together ----
+
+/// Merges points closer than `tol` using a grid whose cells are 100 times larger.
+priv struct Welder { tol: f64, lo: V3, verts: Vec<V3>, next: Vec<u32>, cells: Map<u64, u32> }
+
+const NONE: u32 = 0xffff_ffff
+
+priv fn Welder.cell(w: Welder, p: V3, o: V3) -> u64 {
+    let k = 0.01 / w.tol
+    let q = p.add(o).sub(w.lo).mul(k)
+    ((q.x + 1.0).to_u64() << 42) | ((q.y + 1.0).to_u64() << 21) | (q.z + 1.0).to_u64()
+}
+
+priv fn Welder.index(mut w: Welder, p: V3) -> u32 {
+    let home = w.cell(p, v3(0.0, 0.0, 0.0))
+    let last = home + 1
+    for sx in [-1.0f64, 1.0f64] {
+        for sy in [-1.0f64, 1.0f64] {
+            for sz in [-1.0f64, 1.0f64] {
+                let c = w.cell(p, v3(sx * w.tol, sy * w.tol, sz * w.tol))
+                if c == last { continue }
+                last = c
+                let i = w.cells.get_cloned(c) ?? NONE
+                while i != NONE {
+                    if w.verts[i.to_u64()].sub(p).len() <= w.tol { return i }
+                    i = w.next[i.to_u64()]
+                }
+            }
+        }
+    }
+    let i = w.verts.len().to_u32()
+    w.verts.push(p)
+    w.next.push(w.cells.get_cloned(home) ?? NONE)
+    w.cells.insert(home, i)
+    i
+}
+
+@derive(Copy)
+priv struct Edge { a: u32, b: u32, plane: u32 }
+
+pub fn rebuild(pieces: Pieces, move faces: Vec<Face>, whole: Bounds, size: f64, mut out: Mesh) fails { Error } {
+    let tol = size * 1e-8
+    let w = Welder { tol, lo: whole.lo, verts: [], next: [], cells: Map.new() }
+    let edges: Vec<Edge> = []
+    let ids: Vec<u32> = []
+    for k in 0..pieces.len() {
+        ids.clear()
+        for i in pieces.starts[k].to_u64()..pieces.starts[k + 1].to_u64() { ids.push(w.index(pieces.pts[i])) }
+        for i in 0..ids.len() {
+            let a = ids[i]
+            let b = ids[(i + 1) % ids.len()]
+            if a != b { edges.push(Edge { a, b, plane: pieces.planes[k] }) }
+        }
+    }
+    edges = split_loose_edges(edges, w.verts, tol * 3.0)
+    edges = cancel_pairs(edges, faces.len())
+    let drop = straight_corners(edges, w.verts, tol * 3.0)
+    // Edges come out grouped by plane.
+    let from: u64 = 0
+    let remap: Vec<u32> = Vec.filled(w.verts.len(), NONE)
+    while from < edges.len() {
+        let to = from
+        while to < edges.len() && edges[to].plane == edges[from].plane { to += 1 }
+        let f = faces[edges[from].plane.to_u64()]
+        let fid = out.faces.len().to_u32()
+        out.faces.push(f)
+        for t in fill_region(edges, from, to, w.verts, drop, f.n, tol * 3.0)? {
+            let ids = [t.0, t.1, t.2]
+            for k in 0..3 {
+                let v = ids[k].to_u64()
+                if remap[v] == NONE {
+                    remap[v] = out.verts.len().to_u32()
+                    out.verts.push(w.verts[v])
+                }
+                ids[k] = remap[v]
+            }
+            out.tris.push(Tri { a: ids[0], b: ids[1], c: ids[2], face: fid })
+        }
+        from = to
+    }
+}
+
+/// Neighbors can be split at different points. Every edge without a partner gets all loose
+/// corners that lie on it, so both sides end up with the same short edges.
+priv fn split_loose_edges(edges: Vec<Edge>, verts: Vec<V3>, tol: f64) -> Vec<Edge> {
+    let count: Map<u64, i64> = Map.with_capacity(edges.len())
+    for e in edges {
+        let k = edge_key(e.a, e.b)
+        count.insert(k, (count.get_cloned(k) ?? 0) + 1)
+    }
+    let loose = [(count.get_cloned(edge_key(e.a, e.b)) ?? 0) != (count.get_cloned(edge_key(e.b, e.a)) ?? 0) for e in edges]
+    let marked: Vec<bool> = Vec.filled(verts.len(), false)
+    let points: Vec<u32> = []
+    for i in 0..edges.len() {
+        if !loose[i] { continue }
+        for v in [edges[i].a, edges[i].b] {
+            if !marked[v.to_u64()] {
+                marked[v.to_u64()] = true
+                points.push(v)
+            }
+        }
+    }
+    points.sort_by { a, b => if verts[a.to_u64()].x < verts[b.to_u64()].x { Ordering.Less } else if verts[a.to_u64()].x > verts[b.to_u64()].x { Ordering.Greater } else { a.cmp(b) } }
+    let out: Vec<Edge> = Vec.with_capacity(edges.len())
+    for i in 0..edges.len() {
+        let e = edges[i]
+        if !loose[i] {
+            out.push(e)
+            continue
+        }
+        let a = verts[e.a.to_u64()]
+        let b = verts[e.b.to_u64()]
+        let dir = b.sub(a)
+        let len = dir.len()
+        dir = dir.unit()
+        let lo = a.min(b)
+        let hi = a.max(b)
+        let hits: Vec<(f64, u32)> = []
+        // Binary search for the first point in the edge's X range.
+        let first: u64 = 0
+        let end = points.len()
+        while first < end {
+            let m = (first + end) / 2
+            if verts[points[m].to_u64()].x < lo.x - tol { first = m + 1 } else { end = m }
+        }
+        for k in first..points.len() {
+            let v = points[k]
+            let p = verts[v.to_u64()]
+            if p.x > hi.x + tol { break }
+            if v == e.a || v == e.b || p.y < lo.y - tol || p.y > hi.y + tol || p.z < lo.z - tol || p.z > hi.z + tol { continue }
+            let t = p.sub(a).dot(dir)
+            if t > 0.0 && t < len && p.sub(a.add(dir.mul(t))).len() <= tol { hits.push((t, v)) }
+        }
+        hits.sort_by { x, y => if x.0 < y.0 { Ordering.Less } else if x.0 > y.0 { Ordering.Greater } else { x.1.cmp(y.1) } }
+        let at = e.a
+        for h in hits {
+            out.push(Edge { a: at, b: h.1, plane: e.plane })
+            at = h.1
+        }
+        out.push(Edge { a: at, b: e.b, plane: e.plane })
+    }
+    out
+}
+
+/// Drops edges that two pieces of one plane share. Returns the rest grouped by plane.
+priv fn cancel_pairs(edges: Vec<Edge>, planes: u64) -> Vec<Edge> {
+    // Sorted by plane into one list, in their order within each: a curved surface has a plane for
+    // almost every triangle, and a list for each would be that many small allocations.
+    let starts: Vec<u32> = Vec.filled(planes + 1, 0u32)
+    for e in edges { starts[e.plane.to_u64() + 1] += 1 }
+    for p in 0..planes { starts[p + 1] += starts[p] }
+    let fill = starts.clone()
+    let sorted: Vec<Edge> = Vec.filled(edges.len(), Edge { a: 0, b: 0, plane: 0 })
+    for e in edges {
+        let p = e.plane.to_u64()
+        sorted[fill[p].to_u64()] = e
+        fill[p] += 1
+    }
+    let out: Vec<Edge> = []
+    let small: Vec<(u64, i64)> = []
+    for p in 0..planes {
+        let g = sorted[starts[p].to_u64()..starts[p + 1].to_u64()]
+        if g.len() <= 32 {
+            // Few edges: the same counting in a short list, reused for every plane.
+            small.clear()
+            for e in g {
+                let back = edge_key(e.b, e.a)
+                let i = small_find(small, back)
+                if i < small.len() && small[i].1 > 0 { small[i].1 -= 1 } else {
+                    let k = small_find(small, edge_key(e.a, e.b))
+                    if k < small.len() { small[k].1 += 1 } else { small.push((edge_key(e.a, e.b), 1)) }
+                }
+            }
+            for e in g {
+                let k = small_find(small, edge_key(e.a, e.b))
+                if k < small.len() && small[k].1 > 0 {
+                    small[k].1 -= 1
+                    out.push(e)
+                }
+            }
+            continue
+        }
+        let count: Map<u64, i64> = Map.with_capacity(g.len())
+        for e in g {
+            let back = edge_key(e.b, e.a)
+            let k = edge_key(e.a, e.b)
+            let n = count.get_cloned(back) ?? 0
+            if n > 0 { count.insert(back, n - 1) } else { count.insert(k, (count.get_cloned(k) ?? 0) + 1) }
+        }
+        for e in g {
+            let k = edge_key(e.a, e.b)
+            let n = count.get_cloned(k) ?? 0
+            if n > 0 {
+                count.insert(k, n - 1)
+                out.push(e)
+            }
+        }
+    }
+    out
+}
+
+/// Where `key` is in `small`, or its length when it is not there.
+priv fn small_find(small: Vec<(u64, i64)>, key: u64) -> u64 {
+    for i in 0..small.len() { if small[i].0 == key { return i } }
+    small.len()
+}
+
+/// Marks corners in the middle of a straight edge, which no face needs.
+priv fn straight_corners(edges: Vec<Edge>, verts: Vec<V3>, tol: f64) -> Vec<bool> {
+    let n1: Vec<u32> = Vec.filled(verts.len(), NONE)
+    let n2: Vec<u32> = Vec.filled(verts.len(), NONE)
+    let busy: Vec<bool> = Vec.filled(verts.len(), false)
+    for e in edges {
+        for k in [(e.a, e.b), (e.b, e.a)] {
+            let v = k.0.to_u64()
+            if n1[v] == NONE || n1[v] == k.1 { n1[v] = k.1 } else if n2[v] == NONE || n2[v] == k.1 { n2[v] = k.1 } else { busy[v] = true }
+        }
+    }
+    let out: Vec<bool> = Vec.filled(verts.len(), false)
+    for v in 0..verts.len() {
+        if busy[v] || n2[v] == NONE { continue }
+        let p = verts[n1[v].to_u64()]
+        let q = verts[n2[v].to_u64()]
+        let dir = q.sub(p).unit()
+        let r = verts[v].sub(p)
+        let t = r.dot(dir)
+        out[v] = t > 0.0 && t < q.sub(p).len() && r.sub(dir.mul(t)).len() <= tol
+    }
+    out
+}
+
+/// Traces the outlines of one flat region and triangulates them.
+priv fn fill_region(edges: Vec<Edge>, from: u64, to: u64, verts: Vec<V3>, drop: Vec<bool>, n: V3, tol: f64) -> Vec<(u32, u32, u32)> fails { Error } {
+    // Project along the main axis of the normal, keeping counter-clockwise outlines that way.
+    let ax = std.f64.abs(n.x)
+    let ay = std.f64.abs(n.y)
+    let az = std.f64.abs(n.z)
+    let axis: u8 = if az >= ax && az >= ay { 2 } else if ax >= ay { 0 } else { 1 }
+    let positive = if axis == 2 { n.z > 0.0 } else if axis == 0 { n.x > 0.0 } else { n.y > 0.0 }
+    let local: Map<u32, u32> = Map.new()
+    let ids: Vec<u32> = []
+    let pts: Vec<P2> = []
+    let leaving: Vec<Vec<u64>> = []
+    for i in from..to {
+        for v in [edges[i].a, edges[i].b] {
+            if local.contains(v) { continue }
+            local.insert(v, ids.len().to_u32())
+            ids.push(v)
+            let p = verts[v.to_u64()]
+            let q = if axis == 2 { p2(p.x, p.y) } else if axis == 0 { p2(p.y, p.z) } else { p2(p.z, p.x) }
+            pts.push(if positive { q } else { p2(q.y, q.x) })
+            leaving.push([])
+        }
+        leaving[(local.get_cloned(edges[i].a) ?? 0).to_u64()].push(i)
+    }
+    let used: Vec<bool> = Vec.filled(to - from, false)
+    let outers: Vec<Vec<u32>> = []
+    let holes: Vec<Vec<u32>> = []
+    for s in from..to {
+        if used[s - from] { continue }
+        let ring: Vec<u32> = []
+        let e = s
+        loop {
+            used[e - from] = true
+            let a = (local.get_cloned(edges[e].a) ?? 0).to_u64()
+            let b = (local.get_cloned(edges[e].b) ?? 0).to_u64()
+            if !drop[edges[e].a.to_u64()] { ring.push(a.to_u32()) }
+            if edges[e].b == edges[s].a { break }
+            // Where outlines touch at a corner, the sharpest left turn keeps them simple.
+            let best: Option<u64> = .None
+            let best_turn = -10.0
+            for o in leaving[b] {
+                if used[o - from] { continue }
+                let c = (local.get_cloned(edges[o].b) ?? 0).to_u64()
+                let dx = pts[b].x - pts[a].x
+                let dy = pts[b].y - pts[a].y
+                let ex = pts[c].x - pts[b].x
+                let ey = pts[c].y - pts[b].y
+                let turn = std.f64.atan2(dx * ey - dy * ex, dx * ex + dy * ey)
+                if turn > best_turn {
+                    best_turn = turn
+                    best = .Some(o)
+                }
+            }
+            let .Some(go) = best else { fail Error { msg: "a face outline does not close" } }
+            e = go
+        }
+        if ring.len() < 3 { continue }
+        if loop_area(pts, ring) > 0.0 { outers.push(ring) } else { holes.push(ring) }
+    }
+    let owned: Vec<Vec<Vec<u32>>> = [[] for _ in 0..outers.len()]
+    for h in holes {
+        let best: Option<u64> = .None
+        let best_area = std.f64.INFINITY
+        for o in 0..outers.len() {
+            // A corner the hole shares with the outline says nothing about being inside.
+            let probe = h[0]
+            for v in h {
+                if !outers[o].contains(v) {
+                    probe = v
+                    break
+                }
+            }
+            let area = loop_area(pts, outers[o])
+            if area < best_area && in_loop(pts, outers[o], pts[probe.to_u64()]) {
+                best = .Some(o)
+                best_area = area
+            }
+        }
+        let .Some(o) = best else { fail Error { msg: "a hole has no outline around it" } }
+        owned[o].push(h.clone())
+    }
+    let out: Vec<(u32, u32, u32)> = []
+    for o in 0..outers.len() {
+        for t in triangulate(pts, outers[o], owned[o], tol)? {
+            out.push((ids[t.0.to_u64()], ids[t.1.to_u64()], ids[t.2.to_u64()]))
+        }
+    }
+    out
+}

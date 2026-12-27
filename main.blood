@@ -1,0 +1,112 @@
+/// The command line.
+namespace bloody3d
+
+const VERSION: str = "0.1.0"
+
+const USAGE: str = """
+    bloody3d: 3D modeling and rendering for agents
+
+      bloody3d                     open the window on the models in this program's folder;
+                                   it shows them in 3D and follows changes (same as a double-click)
+      bloody3d open [PATH]         the same for another folder, or for one script
+      bloody3d eval SCRIPT [--out FILE]... [--render FILE.png] [--view VIEW] [--size N] [--samples N] [--focus PART]
+          run a script, print the facts about each part, write .glb, .stl, .png or .html files;
+          .html is a 3D viewer in one file
+          --samples N draws the .png with path tracing instead: real light, shadows and reflections,
+          as a 3:2 picture; 64 is good, 256 is very clean, and time grows with N
+          --focus PART frames one part, with the others still drawn
+      bloody3d view SCRIPT [--port N]
+          show the model in a browser at a local address; it reloads when the script is saved
+      bloody3d inspect SCRIPT      print the facts only
+      bloody3d spec                print the script language
+      bloody3d mcp [--root DIR]    serve MCP on stdin/stdout; files stay inside DIR
+
+    SCRIPT may be - for stdin. VIEW is quad (default), iso, front, right, top, or degrees
+    around and up from the front, like --view 40,20. --size is the width in pixels, 64 to 2048 for
+    previews and 96 to 4096 with --samples (default 1024).
+
+    """
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio } {
+    try {
+        provide { std.tasks.PoolTasks, ui.WindowHost, Console } { run_cli(std.os.args())? }
+        0
+    } catch {
+        Error { msg } => {
+            std.sys.Stdio.eprintln("error: $msg")
+            1
+        }
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("error: could not read or write standard input or output")
+            1
+        }
+    }
+}
+
+priv fn run_cli(args: Vec<str>) needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, ui.WindowHost, Console } fails { Error, std.sys.IoError } {
+    let cmd = if args.is_empty() { "open" } else { args[0].clone() }
+    // A script dropped on the program, or opened with it.
+    if args.len() == 1 && cmd.ends_with(".b3d") { return show_desktop(cmd)? }
+    let script = ""
+    let outs: Vec<str> = []
+    let root = "."
+    let port: u16 = 0
+    let shot = Shot {}
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if !a.starts_with("--") {
+            if !script.is_empty() { fail Error { msg: "unexpected '$a'" } }
+            script = a
+            continue
+        }
+        if i >= args.len() { fail Error { msg: "$a needs a value" } }
+        let v = args[i].clone()
+        i += 1
+        match a {
+            "--out" => outs.push(v)
+            "--render" => {
+                if !v.ends_with(".png") { fail Error { msg: "--render needs a .png file" } }
+                outs.push(v)
+            }
+            "--view" => shot.view = View.parse(v)?
+            "--size" => shot.size = std.num.parse_u64(v) catch { _ => fail Error { msg: "--size needs a whole number" } }
+            "--samples" => shot.samples = std.num.parse_u64(v) catch { _ => fail Error { msg: "--samples needs a whole number" } }
+            "--focus" => shot.focus = v
+            "--root" => root = v
+            "--port" => port = std.num.parse_u16(v) catch { _ => fail Error { msg: "--port needs a number from 0 to 65535" } }
+            _ => fail Error { msg: "unknown option '$a'; run bloody3d help" }
+        }
+    }
+    match cmd {
+        "eval" | "inspect" => {
+            if script.is_empty() { fail Error { msg: "$cmd needs a script file, or - for stdin" } }
+            let scene = Scene.new()
+            scene.eval(read_script(script)?)?
+            let parts = Scene.into_parts(move scene)
+            for o in outs { if o.ends_with(".b3d") { fail Error { msg: "'$o' must end in .glb, .stl, .html or .png" } } }
+            save_all(outs, parts, shot)?
+            std.sys.Stdio.write_out(describe(parts))?
+        }
+        "open" => show_desktop(if script.is_empty() { split_path(std.sys.Process.self_path()?).0 } else { script.clone() })?
+        "view" => {
+            if script.is_empty() { fail Error { msg: "view needs a script file" } }
+            view(script, port)?
+        }
+        "spec" => std.sys.Stdio.write_out(SPEC)?
+        "mcp" => serve(root)?
+        "help" | "--help" | "-h" => std.sys.Stdio.write_out(USAGE)?
+        "version" | "--version" => std.sys.Stdio.write_out("bloody3d $VERSION\n")?
+        _ => fail Error { msg: "unknown command '$cmd'; run bloody3d help" }
+    }
+}
+
+priv fn read_script(path: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Error } {
+    try {
+        if path == "-" { std.sys.Stdio.read_all_bytes(1_000_000)?.to_str()? } else { std.sys.Fs.read_text(path)? }
+    } catch {
+        std.sys.IoError { .. } => fail Error { msg: "could not read '$path'" }
+        std.Malformed { .. } => fail Error { msg: "'$path' is not UTF-8 text" }
+    }
+}

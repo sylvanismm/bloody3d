@@ -1,0 +1,225 @@
+/// Ray-triangle tracing with a bounding volume hierarchy built by surface area.
+namespace bloody3d
+
+/// A vector stored in 12 bytes; all arithmetic happens in `V3`.
+@derive(Copy)
+pub struct F3 { pub x: f32, pub y: f32, pub z: f32 }
+
+pub fn F3.of(a: V3) -> F3 { F3 { x: a.x.to_f32(), y: a.y.to_f32(), z: a.z.to_f32() } }
+@inline
+pub fn F3.wide(a: F3) -> V3 { v3(a.x.to_f64(), a.y.to_f64(), a.z.to_f64()) }
+
+/// Three corners; `id` is the triangle's place in the caller's list.
+@derive(Copy)
+pub struct Patch { pub a: F3, pub b: F3, pub c: F3, pub id: u32 }
+
+priv fn Patch.bounds(t: Patch) -> Bounds { Bounds.of([t.a.wide(), t.b.wide(), t.c.wide()]) }
+
+/// A direction in 4 bytes: the sphere folded onto a square, good to 0.00007 radians.
+pub fn pack_normal(n: V3) -> u32 {
+    let k = 1.0 / std.f64.max(std.f64.abs(n.x) + std.f64.abs(n.y) + std.f64.abs(n.z), 1e-300)
+    let x = n.x * k
+    let y = n.y * k
+    if n.z < 0.0 {
+        let fold = (1.0 - std.f64.abs(y)) * (if x < 0.0 { -1.0 } else { 1.0 })
+        y = (1.0 - std.f64.abs(x)) * (if y < 0.0 { -1.0 } else { 1.0 })
+        x = fold
+    }
+    ((x * 32767.0 + 32768.5).to_u32() << 16) | (y * 32767.0 + 32768.5).to_u32()
+}
+
+pub fn unpack_normal(p: u32) -> V3 {
+    let x = ((p >> 16).to_f64() - 32768.0) / 32767.0
+    let y = ((p & 0xffff).to_f64() - 32768.0) / 32767.0
+    let z = 1.0 - std.f64.abs(x) - std.f64.abs(y)
+    let t = std.f64.max(0.0, 0.0 - z)
+    v3(if x < 0.0 { x + t } else { x - t }, if y < 0.0 { y + t } else { y - t }, z).unit()
+}
+
+/// A leaf holds `count` triangles from `first`; an inner node has its children at `first` and `first + 1`.
+@derive(Copy)
+priv struct Node { lo: F3, hi: F3, first: u32, count: u32 }
+
+pub struct Bvh { priv nodes: Vec<Node>, priv tris: Vec<Patch> }
+
+/// `at` finds the triangle again with `Bvh.patch`.
+@derive(Copy)
+pub struct Hit { pub t: f64, pub u: f64, pub v: f64, pub id: u32, pub at: u32 }
+
+pub const MISS: u32 = 0xffff_ffff
+
+const BINS: u64 = 12
+
+priv fn V3.axis(a: V3, k: u64) -> f64 { if k == 0 { a.x } else if k == 1 { a.y } else { a.z } }
+
+pub fn Bounds.join(a: Bounds, b: Bounds) -> Bounds { Bounds { lo: a.lo.min(b.lo), hi: a.hi.max(b.hi) } }
+
+priv fn Bounds.half_area(b: Bounds) -> f64 {
+    let d = b.hi.sub(b.lo)
+    if d.x < 0.0 { 0.0 } else { d.x * d.y + d.y * d.z + d.z * d.x }
+}
+
+pub fn Bvh.patch(b: Bvh, at: u32) -> Patch { b.tris[at.to_u64()] }
+
+/// Sorts `tris` in place, so building needs almost no memory besides the result.
+pub fn Bvh.build(move tris: Vec<Patch>) -> Bvh {
+    let n = tris.len()
+    let none = Bounds.of([])
+    let nodes: Vec<Node> = [Node { lo: F3.of(none.lo), hi: F3.of(none.hi), first: 0, count: 0 }]
+    let todo: Vec<(u64, u64, u64)> = [(0u64, 0u64, n)]
+    while todo.len() > 0 {
+        let (at, from, to) = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let all = none
+        let mids = none
+        for i in from..to {
+            let b = tris[i].bounds()
+            all = all.join(b)
+            let c = b.lo.add(b.hi).mul(0.5)
+            mids = Bounds { lo: mids.lo.min(c), hi: mids.hi.max(c) }
+        }
+        let leaf = Node { lo: F3.of(all.lo), hi: F3.of(all.hi), first: from.to_u32(), count: (to - from).to_u32() }
+        let split: Option<(u64, f64)> = if to - from <= 2 { .None } else { best_split(tris, from, to, mids, all) }
+        let .Some(plane) = split else {
+            nodes[at] = leaf
+            continue
+        }
+        let mid = from
+        for i in from..to {
+            let t = tris[i]
+            let b = t.bounds()
+            if (b.lo.axis(plane.0) + b.hi.axis(plane.0)) * 0.5 < plane.1 {
+                tris[i] = tris[mid]
+                tris[mid] = t
+                mid += 1
+            }
+        }
+        if mid == from || mid == to {
+            nodes[at] = leaf
+            continue
+        }
+        let kids = nodes.len()
+        nodes[at] = Node { first: kids.to_u32(), count: 0, ..leaf }
+        nodes.push(leaf)
+        nodes.push(leaf)
+        todo.push((kids, from, mid))
+        todo.push((kids + 1, mid, to))
+    }
+    Bvh { nodes, tris }
+}
+
+/// The cheapest of a few evenly spaced planes, or nothing when a leaf is cheaper.
+priv fn best_split(tris: Vec<Patch>, from: u64, to: u64, mids: Bounds, all: Bounds) -> Option<(u64, f64)> {
+    let best: Option<(u64, f64)> = .None
+    let best_cost = if to - from <= 8 { (to - from).to_f64() * all.half_area() } else { std.f64.INFINITY }
+    for k in 0..3 {
+        let lo = mids.lo.axis(k)
+        let width = mids.hi.axis(k) - lo
+        if !(width > 0.0) { continue }
+        let bins: Vec<Bounds> = Vec.filled(BINS, Bounds.of([]))
+        let counts: Vec<u64> = Vec.filled(BINS, 0)
+        for i in from..to {
+            let b = tris[i].bounds()
+            let c = (b.lo.axis(k) + b.hi.axis(k)) * 0.5
+            let j = std.num.min(((c - lo) / width * BINS.to_f64()).to_u64(), BINS - 1)
+            bins[j] = bins[j].join(b)
+            counts[j] = counts[j] + 1
+        }
+        for cut in 1..BINS {
+            let left = Bounds.of([])
+            let right = Bounds.of([])
+            let nl: u64 = 0
+            let nr: u64 = 0
+            for j in 0..BINS {
+                if j < cut {
+                    left = left.join(bins[j])
+                    nl += counts[j]
+                } else {
+                    right = right.join(bins[j])
+                    nr += counts[j]
+                }
+            }
+            if nl == 0 || nr == 0 { continue }
+            let cost = all.half_area() + left.half_area() * nl.to_f64() + right.half_area() * nr.to_f64()
+            if cost < best_cost {
+                best_cost = cost
+                best = .Some((k, lo + width * cut.to_f64() / BINS.to_f64()))
+            }
+        }
+    }
+    best
+}
+
+/// Distance at which the ray enters the box, or infinity.
+@inline
+priv fn enter(n: Node, o: V3, inv: V3, far: f64) -> f64 {
+    let x0 = (n.lo.x.to_f64() - o.x) * inv.x
+    let x1 = (n.hi.x.to_f64() - o.x) * inv.x
+    let y0 = (n.lo.y.to_f64() - o.y) * inv.y
+    let y1 = (n.hi.y.to_f64() - o.y) * inv.y
+    let z0 = (n.lo.z.to_f64() - o.z) * inv.z
+    let z1 = (n.hi.z.to_f64() - o.z) * inv.z
+    let near = std.f64.max(std.f64.max(std.f64.min(x0, x1), std.f64.min(y0, y1)), std.f64.max(std.f64.min(z0, z1), 0.0))
+    let exit = std.f64.min(std.f64.min(std.f64.max(x0, x1), std.f64.max(y0, y1)), std.f64.min(std.f64.max(z0, z1), far))
+    if near <= exit * 1.0000001 { near } else { std.f64.INFINITY }
+}
+
+/// The nearest hit closer than `far`. With `any`, the first hit found, which is enough for shadows.
+pub fn Bvh.trace(b: Bvh, o: V3, d: V3, far: f64, any: bool) -> Hit {
+    let hit = Hit { t: far, u: 0.0, v: 0.0, id: MISS, at: 0 }
+    let inv = v3(1.0 / d.x, 1.0 / d.y, 1.0 / d.z)
+    let nodes = b.nodes.view_of()
+    let tris = b.tris.view_of()
+    let stack: [u32; 96] = [0; 96]
+    // How far away each waiting node starts.
+    let starts: [f32; 96] = [0.0; 96]
+    let top: u64 = 0
+    if enter(nodes[0], o, inv, far) == std.f64.INFINITY { return hit }
+    let at: u64 = 0
+    loop {
+        let n = nodes[at]
+        if n.count > 0 {
+            for i in n.first.to_u64()..(n.first + n.count).to_u64() {
+                let t = tris[i]
+                let a = t.a.wide()
+                let e1 = t.b.wide().sub(a)
+                let e2 = t.c.wide().sub(a)
+                let p = d.cross(e2)
+                let det = e1.dot(p)
+                if det == 0.0 { continue }
+                let k = 1.0 / det
+                let s = o.sub(a)
+                let u = s.dot(p) * k
+                if u < 0.0 || u > 1.0 { continue }
+                let q = s.cross(e1)
+                let v = d.dot(q) * k
+                if v < 0.0 || u + v > 1.0 { continue }
+                let dist = e2.dot(q) * k
+                if dist > 0.0 && dist < hit.t {
+                    hit = Hit { t: dist, u, v, id: t.id, at: i.to_u32() }
+                    if any { return hit }
+                }
+            }
+        } else {
+            let l = n.first.to_u64()
+            let tl = enter(nodes[l], o, inv, hit.t)
+            let tr = enter(nodes[l + 1], o, inv, hit.t)
+            let near = if tl <= tr { l } else { l + 1 }
+            if std.f64.max(tl, tr) < std.f64.INFINITY && top < 96 {
+                stack[top] = (l + l + 1 - near).to_u32()
+                starts[top] = std.f64.max(tl, tr).to_f32()
+                top += 1
+            }
+            if std.f64.min(tl, tr) < std.f64.INFINITY {
+                at = near
+                continue
+            }
+        }
+        // Nodes that begin behind the hit can be dropped; the factor covers rounding to 32 bits.
+        while top > 0 && starts[top - 1].to_f64() > hit.t * 1.000001 { top -= 1 }
+        if top == 0 { break }
+        top -= 1
+        at = stack[top].to_u64()
+    }
+    hit
+}

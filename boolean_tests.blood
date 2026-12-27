@@ -1,0 +1,125 @@
+namespace bloody3d
+
+priv fn at(m: Mesh, x: f64, y: f64, z: f64) -> Mesh fails { Error } { m.transform(Xf.move_by(v3(x, y, z)))? }
+priv fn vol(m: Mesh) -> f64 { m.facts().volume }
+
+test "a drilled plate keeps exact volume and few triangles" {
+    let m = boolean(box(4.0, 2.0, 0.4, 0.0)?, cone(0.5, 0.5, 1.0, 32)?, .Cut)?
+    assert near(vol(m), 3.2 - ngon(0.5, 32.0) * 0.4)
+    // Two 36-corner faces with a hole, 32 wall quads, 4 sides.
+    assert m.tris.len() == 2 * 36 + 64 + 8
+    for i in 0..4 {
+        let x = if i % 2 == 0 { 1.4 } else { -1.4 }
+        let y = if i < 2 { 0.5 } else { -0.5 }
+        m = boolean(m, at(cone(0.25, 0.25, 1.0, 32)?, x, y, 0.0)?, .Cut)?
+    }
+    assert near(vol(m), 3.2 - ngon(0.5, 32.0) * 0.4 - 4.0 * ngon(0.25, 32.0) * 0.4)
+}
+
+test "overlapping, flush and nested boxes" {
+    let a = box(2.0, 2.0, 2.0, 0.0)?
+    let shifted = at(a, 1.0, 0.5, 0.25)?
+    let common = 1.0 * 1.5 * 1.75
+    assert near(vol(boolean(a, shifted, .Add)?), 16.0 - common)
+    assert near(vol(boolean(a, shifted, .Cut)?), 8.0 - common)
+    assert near(vol(boolean(a, shifted, .Intersect)?), common)
+    // Sharing a whole face, and sharing part of one.
+    let flush = boolean(a, at(a, 2.0, 0.0, 0.0)?, .Add)?
+    assert near(vol(flush), 16.0) && flush.tris.len() == 12
+    assert near(vol(boolean(a, at(box(1.0, 1.0, 1.0, 0.0)?, 1.5, 0.5, 0.5)?, .Add)?), 9.0)
+    // Cutting exactly to a face, and hollowing out the inside.
+    assert near(vol(boolean(a, at(box(1.0, 2.0, 1.0, 0.0)?, 0.0, 0.0, 0.5)?, .Cut)?), 6.0)
+    assert near(vol(boolean(a, box(1.0, 1.0, 1.0, 0.0)?, .Cut)?), 7.0)
+    // The same solid twice.
+    assert near(vol(boolean(a, a, .Add)?), 8.0) && near(vol(boolean(a, a, .Intersect)?), 8.0)
+    assert (try boolean(a, a, .Cut)).is_err()
+}
+
+test "solids that only share an edge are refused" {
+    let a = box(1.0, 1.0, 1.0, 0.0)?
+    assert (try boolean(a, at(a, 1.0, 1.0, 0.0)?, .Add)).is_err()
+}
+
+test "a tool's material shows only if it has one" {
+    let part = box(2.0, 2.0, 2.0, 0.0)?
+    part.mats = [Material { name: "steel" }]
+    let tool = cone(0.5, 0.5, 4.0, 12)?
+    assert boolean(part, tool, .Cut)?.mats.len() == 1
+    tool.mats = [Material { name: "brass" }]
+    assert boolean(part, tool, .Add)?.mats.len() == 2
+}
+
+/// For any solids: |A+B| + |A*B| = |A| + |B| and |A-B| + |A*B| = |A|.
+priv fn check_volumes(a: Mesh, b: Mesh) fails { Error } {
+    let shared = try boolean(a, b, .Intersect)
+    // Solids whose bounds overlap can still miss each other.
+    let both = match shared {
+        .Ok(m) => vol(m)
+        .Err(e) => if e.msg.contains("left nothing behind") { 0.0 } else { fail e.clone() }
+    }
+    assert near(vol(boolean(a, b, .Add)?) + both, vol(a) + vol(b))
+    assert near(vol(boolean(a, b, .Cut)?) + both, vol(a))
+    let painted = boolean(a, b, .Paint)?.facts()
+    assert near(painted.volume, vol(a)) && near(painted.area, a.facts().area)
+}
+
+priv fn random_solid(k: u64) -> Mesh fails { Error } {
+    match k % 4 {
+        0 => box(2.0, 1.4, 1.1, 0.0)?
+        1 => cone(0.8, 0.8, 2.2, 20)?
+        2 => cone(1.0, 0.3, 1.7, 14)?
+        _ => sphere(0.9, 18, 9)?
+    }
+}
+
+test "random overlapping solids" (seed: u64) {
+    let rng = seed * 7919 + 17
+    for _ in 0..12 {
+        let r: Vec<f64> = []
+        for _ in 0..8 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            r.push((rng / 65536).to_f64() / 32768.0)
+        }
+        let a = random_solid((r[0] * 4.0).to_u64())?.transform(Xf.rotate(r[1] * 360.0, r[2] * 360.0, 0.0))?
+        let b = random_solid((r[3] * 4.0).to_u64())?.transform(Xf.rotate(r[4] * 360.0, 0.0, r[1] * 90.0))?
+        b = at(b, r[5] * 0.9, r[6] * 0.9, r[7] * 0.9)?
+        if (try boolean(a, b, .Intersect)).is_err() {
+            // A few pairs miss each other.
+            assert near(vol(boolean(a, b, .Add)?), vol(a) + vol(b))
+            continue
+        }
+        check_volumes(a, b)?
+    }
+}
+
+test "random boxes on a grid share many faces and edges" (seed: u64) {
+    let rng = seed * 104729 + 3
+    let m = box(4.0, 4.0, 4.0, 0.0)?
+    let cells: Vec<bool> = Vec.filled(64, true)
+    for _ in 0..6 {
+        let s: Vec<u64> = []
+        for _ in 0..6 {
+            rng = (rng * 1103515245 + 12345) % 2147483648
+            s.push(rng / 65536)
+        }
+        let lo = [s[0] % 4, s[1] % 4, s[2] % 4]
+        let size = [1 + s[3] % (4 - lo[0]), 1 + s[4] % (4 - lo[1]), 1 + s[5] % (4 - lo[2])]
+        let tool = box(size[0].to_f64(), size[1].to_f64(), size[2].to_f64(), 0.0)?
+        tool = at(tool, lo[0].to_f64() + size[0].to_f64() * 0.5 - 2.0, lo[1].to_f64() + size[1].to_f64() * 0.5 - 2.0, lo[2].to_f64() + size[2].to_f64() * 0.5 - 2.0)?
+        // Results that touch themselves along an edge are refused; skip those steps.
+        let step = try boolean(m, tool, .Cut)
+        if step is .Ok(cut) {
+            m = cut.clone()
+            for x in lo[0]..lo[0] + size[0] {
+                for y in lo[1]..lo[1] + size[1] {
+                    for z in lo[2]..lo[2] + size[2] { cells[x * 16 + y * 4 + z] = false }
+                }
+            }
+        }
+        let left: u64 = 0
+        for c in cells {
+            if c { left += 1 }
+        }
+        assert near(vol(m), left.to_f64())
+    }
+}

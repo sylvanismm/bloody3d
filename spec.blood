@@ -1,0 +1,51 @@
+namespace bloody3d
+
+/// The whole script language on one page: `bloody3d spec`, and the MCP server's instructions.
+pub const SPEC: str = """
+    bloody3d scripts build watertight solids. Z is up. Angles for rot are in degrees; sin, cos and tan take radians.
+
+      def bolt(r, l=2) = cyl(r, l) | add(cyl(r * 1.8, r, segs=6, at=(0, 0, l / 2)))   # a reusable shape
+      plate = box(4, 2, 0.4, round=0.05)           # names without a leading _ are exported parts
+        | mat("steel", color=(0.55, 0.6, 0.68), metallic=0.9, roughness=0.3)
+        | cut(cyl(0.25, 1), at=[(1.4 * s, 0.5 * s, 0) for s in [-1, 1]])   # cutters are longer than the part
+        | cut(text("A-7", 0.5, 0.18, 1))           # engraved 0.02 deep
+      _tool = bolt(0.1, l=1)                       # _names are helpers and are not exported
+
+    SHAPES, centered on the origin; the first five also take at=(x,y,z) or a list of points, and z0= for the bottom
+      box(x, y, z, round=0)   cyl(r, h, segs=32, round=0)   cone(r0, r1, h, segs=32)   sphere(r, segs=32, rings=16)
+      thread(r, pitch, length, segs=48)   a right-handed screw; for the nut, cut with a slightly larger r
+      revolve([(r,z), ...], segs=32)   takes at and z0 too; an open profile closes along the axis, repeat the first point for a ring
+      extrude([(x,y), ...], z0, z1, holes=[[...]], plane="xy", round=0)   round is for the edges of both ends
+      text("ABC", size, z0, z1, plane="xy")   A-Z 0-9 . , : ; ! ? - + = / _ ' " # % ( ); size is the letter height
+      loft([(position, outline), ...], steps=8, plane="xy")   a smooth skin through outlines with equal point counts
+      oval(w, h, x=0, y=0, power=2, segs=48)   an outline for loft, extrude and sweep; power 4 is a soft rectangle
+      tube([(x,y,z), ...], r, segs=24, steps=1)   a round bar along a path; steps=8 bends it smoothly
+      sweep(outline, [(x,y,z), ...], steps=1)   any outline along a path, x to the right and y up as seen from behind;
+          repeat the first point to close the path
+      plane="xz" stands the outline up to be seen from the front and runs along Y; "yz" is seen from the right and runs along X
+
+    OPERATIONS, written solid | op(...)
+      add(b, ..., at=)  cut(b, ..., at=)  intersect(b)      b may be a list of solids
+      move(x, y, z)  rot(x, y, z)  scale(k) or scale(x, y, z)
+      mirror(x)  joins the solid and its mirror image; mirror(x, union=false) only flips it
+      array(n, (dx, dy, dz))   radial(n, r=0, axis=z)
+      bevel(r, steps=1)  shell(t, open=z)   convex solids only: use them before cut and add; open leaves out the top
+      mat("name", color=(r, g, b), metallic=0, roughness=0.6, coat=0, glass=0, glow=0, pattern="", pattern_size=0.02)
+          0 to 1, linear color. coat=1 is car paint, glass=1 is clear, glow (0 to 100) gives off light. A pattern draws
+          fine detail without triangles: "carbon" "brushed" "knurl" "grain" "flakes"; pattern_size is one repeat
+      paint(tool)  gives the surface inside the tool the material of the tool; the shape stays the same
+
+    VALUES
+      numbers + - * / // %   lists [1, 2] + [3], list[0]   [expr for i in range(n)]
+      pi sin cos tan sqrt abs floor min max range(n) range(a, b)   # starts a comment
+      def name(a, b=1) = expression   sees its own values and the script's names; it cannot call itself
+
+    RULES
+      The front faces -Y. Numbers have no unit: .glb viewers read them as metres, 3D printers read .stl as millimetres.
+      A line that starts with | continues the one before. If any line fails, nothing changes.
+      A cutter that misses is accepted and changes nothing. A line such as _check = a | intersect(b) stops the script
+          when a and b do not overlap.
+      Joined shapes must overlap or share a face. Touching along an edge is refused; touching at a point is not noticed.
+      Round shapes are polygons with segs sides, so a hole of radius r is slightly smaller than a true circle.
+      Work small to large: finish a detailed tool first and apply it once, as add([a, b, c]) does.
+    """

@@ -1,0 +1,186 @@
+namespace bloody3d
+
+/// Copies of the parts, or of the one named `only`. The program lends or moves them instead; tests
+/// compare copies.
+pub fn Scene.parts(s: Scene, only: str = "") -> Vec<Part> {
+    let out: Vec<Part> = []
+    let names = s.vars.keys_view()
+    let vals = s.vars.values_view()
+    for i in 0..names.len() {
+        if vals[i] is .Solid(m) {
+            if !names[i].starts_with("_") && (only.is_empty() || names[i] == only) { out.push(Part { name: names[i].clone(), mesh: m.clone() }) }
+        }
+    }
+    out
+}
+
+priv fn run(code: str) -> Scene fails { Error } {
+    let s = Scene.new()
+    s.eval(code)?
+    s
+}
+
+priv fn why(code: str) -> str {
+    match try run(code) {
+        .Ok(_) => "it worked"
+        .Err(e) => e.msg.clone()
+    }
+}
+
+priv fn number(code: str) -> f64 fails { Error } {
+    let s = run("v = $code")?
+    let .Some(v) = s.vars.get_cloned("v") else { fail Error { msg: "no v" } }
+    let .Num(x) = v else { fail Error { msg: "not a number" } }
+    x
+}
+
+test "arithmetic, lists and loops" {
+    assert number("1 + 2 * 3 - 4 / 2")? == 5.0
+    assert number("-(2 + 1) * -2")? == 6.0
+    assert number("7 // 2 + 7 % 4 + 1.5e1")? == 21.0
+    assert number("[10, 20, 30][1] + max(1, 5, 2)")? == 25.0
+    assert number("[[i * 10 + j for j in range(3)] for i in range(2, 5)][2][1]")? == 41.0
+    assert number("([1] + [2, 3])[2]")? == 3.0
+    assert near(number("sin(pi / 2) + cos(0) + sqrt(16)")?, 6.0)
+}
+
+test "a pipe can continue on the next line" {
+    let s = run("# plate\nplate = box(4, 2, 0.4)  # base\n  | cut(cyl(0.5, 1))\n\n  | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (1.4,0.5,0)])\n_helper = box(1, 1, 1); n = 3")?
+    let parts = s.parts()
+    assert parts.len() == 1 && parts[0].name == "plate"
+    assert near(parts[0].mesh.facts().volume, 3.2 - 0.4 * (ngon(0.5, 32.0) + 2.0 * ngon(0.25, 32.0)))
+}
+
+test "every shape and operation" {
+    let s = run("""
+        a = extrude([(0,0), (2,0), (0,2)], 0, 3, holes=[[(0.2,0.2), (0.6,0.2), (0.2,0.6)]], plane="xz")
+        b = revolve([(1,0), (2,0), (2,1), (1,1), (1,0)], segs=24)
+        c = revolve([(1,0), (0.5,2)], segs=16)
+        d = box(1, 1, 1, z0=0) | array(3, (2, 0, 0))
+        e = cyl(0.2, 1, segs=8) | radial(6, r=2)
+        f = box(2, 1, 1, at=(0.5, 0, 0)) | mirror(x)
+        g = box(1, 1, 1) | mirror("y", union=false) | scale(2) | rot(0, 90, 0) | move(z=5)
+        h = sphere(1) | intersect(box(4, 4, 4, z0=0)) | mat("gold", color=(1, 0.8, 0.3), metallic=1)
+        i = cone(1, 0, 2) | add([box(1, 1, 1, at=(5,0,0)), box(1, 1, 1, at=(7,0,0))])
+        """)?
+    let vols = [near(p.mesh.facts().volume, match p.name {
+        "a" => (2.0 - 0.08) * 3.0
+        "b" => ngon(2.0, 24.0) - ngon(1.0, 24.0)
+        "d" => 3.0
+        "e" => 6.0 * ngon(0.2, 8.0)
+        "f" => 3.0
+        "g" => 8.0
+        "i" => ngon(1.0, 32.0) * 2.0 / 3.0 + 2.0
+        _ => p.mesh.facts().volume
+    }) for p in s.parts()]
+    assert vols.len() == 9
+    for ok in vols { assert ok }
+}
+
+test "mistakes name the line and the fix" {
+    assert why("a = 1\nb = boxx(1)").starts_with("line 2: there is no function 'boxx'")
+    assert why("a = box(1, 2)") == "line 1: box needs 'z'"
+    assert why("a = box(1, 2, 3, w=4)").contains("box has no 'w'; it takes x, y, z, at, z0")
+    assert why("a = box(1, 2, 3, x=4)").contains("got 'x' twice")
+    assert why("a = box(1, -2, 3)").contains("'y' must be positive")
+    assert why("a = (1 + 2").contains("expected ')'")
+    assert why("a = \"abc").contains("closing quote")
+    assert why("a = 1 / 0").contains("division by zero")
+    assert why("a = cut(box(1,1,1))").contains("write 'cut' after a solid")
+    assert why("a = 3 | move(1)").contains("needs a solid on its left")
+    assert why("a = q").contains("'q' is not defined")
+    assert why("a = box(1,1,1) | cut(box(2,2,2))").contains("left nothing behind")
+    assert why("a = 1 2").contains("unexpected '2'")
+    assert why("a = é").contains("unexpected character")
+    assert why("a = [1,2][5]").contains("outside the list")
+    assert why("a = [1]\n  + [2]").starts_with("line 2: this line does nothing")
+    assert why("a = 1e999").contains("too large")
+}
+
+test "limits hold" {
+    let deep = ""
+    for _ in 0..5000 { deep.push("(") }
+    assert why("a = $deep").contains("too many nested")
+    assert why("a = [[[0 for i in range(999)] for j in range(999)] for k in range(999)]").contains("too much work")
+    assert why("a = sphere(1, segs=256, rings=128) | array(100, (3,0,0))").contains("limit of 200000 triangles")
+    let doubling = "a = [1]"
+    for _ in 0..40 { doubling.push("\na = [a, a]") }
+    assert why(doubling).contains("too much work")
+    assert why("a = range(1e9)").contains("at most 4096")
+}
+
+test "a failed script leaves the scene alone" {
+    let s = run("a = box(1, 1, 1)\nk = 2")?
+    assert (try s.eval("a = box(k, 1, 1)\nb = box(0, 1, 1)")).is_err()
+    assert s.parts().len() == 1 && near(s.parts()[0].mesh.facts().volume, 1.0)
+    s.eval("a = a | scale(k)")?
+    assert near(s.parts()[0].mesh.facts().volume, 8.0)
+}
+
+test "a run can be taken back, and parts move out of a finished scene without copies" {
+    let s = Scene.new()
+    s.eval("a = box(1, 1, 1)\n_h = box(2, 2, 2)\nb = sphere(1)")?
+    // A failed run puts back names it changed, names it reworked twice, and removes names it made.
+    let why = try s.eval("a = box(3, 3, 3)\na = a | move(1, 0, 0)\nc = box(1, 1, 1)\nd = nope(1)")
+    assert why.is_err()
+    assert s.parts().len() == 2 && near(s.parts("a")[0].mesh.facts().volume, 1.0) && !s.vars.contains("c")
+    // A run that worked can still be taken back.
+    let undo = s.run("b = box(2, 1, 1)\ne = box(1, 1, 1)")?
+    assert near(s.parts("b")[0].mesh.facts().volume, 2.0) && s.parts().len() == 3
+    s.undo(move undo)
+    assert s.parts("b")[0].mesh.facts().volume > 4.0 && !s.vars.contains("e")
+    // Lent parts leave the scene's order and values as they were once they are back.
+    let lent = s.lend_parts()
+    assert lent.len() == 2 && lent[1].name == "b"
+    s.return_parts(move lent)
+    assert s.parts().len() == 2 && near(s.parts("a")[0].mesh.facts().volume, 1.0) && s.parts()[1].name == "b"
+    // In script order, without the helper.
+    let parts = Scene.into_parts(move s)
+    assert parts.len() == 2 && parts[0].name == "a" && parts[1].name == "b"
+}
+
+test "materials keep glass, glow and patterns, and GLB carries them" {
+    let s = Scene.new()
+    s.eval("a = box(1, 1, 1) | mat(\"m\", glass=0.9, glow=2, coat=1, pattern=\"carbon\", pattern_size=0.1)")?
+    let m = s.parts()[0].mesh.mats[0].clone()
+    assert m.glass == 0.9 && m.glow == 2.0 && m.pattern == "carbon" && m.pattern_size == 0.1
+    let glb = write_glb(s.parts())
+    let text = std.text.from_utf8_lossy(glb)
+    for want in ["\"extensionsUsed\":[\"KHR_materials_clearcoat\",\"KHR_materials_transmission\",\"KHR_materials_emissive_strength\"]", "\"transmissionFactor\":0.9", "\"emissiveStrength\":2"] {
+        assert text.contains(want)
+    }
+    assert (try s.eval("a = box(1, 1, 1) | mat(\"m\", pattern=\"wool\")")).is_err()
+}
+
+test "def makes reusable functions" {
+    let s = run("def peg(r, h=2) = cyl(r, h, segs=4)\n  | move(x=r)\nr = 5\ndef both(a) = [peg(a), peg(a, h=a * 4)]\np = peg(1)\nq = both(0.5)[1]\nn = [peg(i + 1, 1) for i in range(3)][2]")?
+    assert s.parts().len() == 3
+    assert near(s.parts()[0].mesh.facts().volume, 4.0) && near(s.parts()[2].mesh.facts().volume, 18.0)
+    // Definitions stay for later calls, and do not see the caller's names.
+    s.eval("def outer(r) = inner(1)\ndef inner(k) = box(r, k, k)\nz = outer(2)")?
+    assert near(s.parts()[3].mesh.facts().volume, 5.0)
+    assert why("def f(a) = f(a)\nb = f(1)").contains("calls itself")
+    assert why("def f(a) = g(a)\ndef g(a) = f(a)\nb = f(1)").contains("calls itself")
+    assert why("def f(a, b=1) = a + b\nc = f()").contains("needs 'a'")
+    assert why("def f(a) = box(a, 1)\nx = 1\nc = f(1)") == "line 3: in 'f' (its line 1): box needs 'z'"
+    assert why("def f(a) = a +").contains("line 1")
+    assert why("def f(a, a) = 1").contains("twice")
+    assert why("def f(a) = 1\nb = f(1, 2)").contains("at most 1")
+}
+
+test "tools with and without materials keep their own" {
+    let s = run("a = box(4, 1, 1) | mat(\"body\") | cut(box(0.5, 2, 2, at=(-1, 0, 0)) | mat(\"dark\"), box(0.5, 2, 2, at=(1, 0, 0)))")?
+    let m = s.parts()[0].mesh.clone()
+    for t in m.tris {
+        let (a, b, c) = m.corners(t)
+        let f = m.faces[t.face.to_u64()]
+        let x = (a.x + b.x + c.x) / 3.0
+        assert (m.mats[f.mat.to_u64()].name == "dark") == (x < -0.7 && x > -1.3 && std.f64.abs(f.n.x) > 0.5)
+    }
+}
+
+test "the example on the language page runs" {
+    let from = SPEC.find("  def bolt") ?? 0
+    let to = SPEC.find("SHAPES") ?? 0
+    assert from > 0 && run(SPEC[from..to].clone())?.parts().len() == 1
+}

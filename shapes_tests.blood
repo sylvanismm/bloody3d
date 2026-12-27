@@ -1,0 +1,116 @@
+namespace bloody3d
+
+/// Test helper: relative closeness.
+pub fn near(a: f64, b: f64) -> bool { std.f64.abs(a - b) <= 1e-9 * std.f64.max(1.0, std.f64.abs(b)) }
+
+/// Area of a regular polygon with `segs` corners on a circle of radius `r`.
+pub fn ngon(r: f64, segs: f64) -> f64 { 0.5 * segs * r * r * std.f64.sin(2.0 * std.f64.PI / segs) }
+
+test "box volume, area and bounds" {
+    let m = box(4.0, 2.0, 0.5, 0.0)?
+    m.require_solid("box")?
+    let f = m.facts()
+    assert near(f.volume, 4.0)
+    assert near(f.area, 22.0)
+    assert f.lo.x == -2.0 && f.hi.y == 1.0 && f.hi.z == 0.25
+}
+
+test "round shapes match polygon formulas" {
+    let c = cone(1.0, 1.0, 3.0, 32)?
+    c.require_solid("cyl")?
+    assert near(c.facts().volume, ngon(1.0, 32.0) * 3.0)
+    let k = cone(2.0, 0.0, 3.0, 16)?
+    k.require_solid("cone")?
+    assert near(k.facts().volume, ngon(2.0, 16.0))
+    let up = cone(0.0, 2.0, 3.0, 16)?
+    up.require_solid("cone")?
+    assert near(up.facts().volume, ngon(2.0, 16.0))
+    let s = sphere(1.0, 64, 32)?
+    s.require_solid("sphere")?
+    let v = s.facts().volume
+    assert v > 4.15 && v < 4.18879
+}
+
+test "face planes agree with their triangles" {
+    for m in [sphere(1.0, 12, 6)?, cone(2.0, 1.0, 1.0, 8)?, cone(0.0, 1.0, 1.0, 8)?, box(1.0, 2.0, 3.0, 0.0)?] {
+        for t in m.tris {
+            let (a, b, c) = m.corners(t)
+            let f = m.faces[t.face.to_u64()]
+            assert b.sub(a).cross(c.sub(a)).unit().dot(f.n) > 0.999999
+            assert near(f.n.dot(b), f.d)
+        }
+    }
+}
+
+priv fn square(r: f64) -> Vec<P2> { [p2(0.0 - r, 0.0 - r), p2(r, 0.0 - r), p2(r, r), p2(0.0 - r, r)] }
+
+test "revolved ring and extruded frame" {
+    let ring = revolve([p2(1.0, 0.0), p2(2.0, 0.0), p2(2.0, 1.0), p2(1.0, 1.0)], 24)?
+    ring.require_solid("ring")?
+    assert near(ring.facts().volume, ngon(2.0, 24.0) - ngon(1.0, 24.0))
+    let hole2: Vec<P2> = [p2(1.5, 1.5), p2(1.8, 1.5), p2(1.8, 1.8)]
+    let frame = extrude(square(2.0), [square(1.0), hole2], 0.0, 3.0, 0.0)?
+    frame.require_solid("frame")?
+    assert near(frame.facts().volume, (16.0 - 4.0 - 0.045) * 3.0)
+}
+
+test "bad outlines are refused" {
+    assert (try extrude([p2(0.0, 0.0), p2(1.0, 1.0), p2(1.0, 0.0), p2(0.0, 1.0)], [], 0.0, 1.0, 0.0)).is_err()
+    assert (try extrude([p2(0.0, 0.0), p2(1.0, 0.0), p2(1.0, 0.0), p2(0.0, 1.0)], [], 0.0, 1.0, 0.0)).is_err()
+    assert (try revolve([p2(-1.0, 0.0), p2(1.0, 0.0), p2(1.0, 1.0)], 8)).is_err()
+}
+
+test "transforms keep solids right side out" {
+    let m = box(1.0, 2.0, 3.0, 0.0)?.transform(Xf.scale_by(v3(-1.0, 2.0, 1.0)))?.transform(Xf.rotate(30.0, 40.0, 50.0))?
+    m.require_solid("moved")?
+    assert near(m.facts().volume, 12.0)
+    assert (try m.transform(Xf.scale_by(v3(0.0, 1.0, 1.0)))).is_err()
+}
+
+test "sweeps, threads, shells, bevels and letters are closed solids" {
+    // A straight sweep is an extrusion; outline x points right and y up, seen from behind.
+    let ell: Vec<P2> = [p2(0.0, 0.0), p2(2.0, 0.0), p2(2.0, 1.0), p2(1.0, 1.0), p2(1.0, 3.0), p2(0.0, 3.0)]
+    let bar = sweep(ell, [v3(0.0, 0.0, 0.0), v3(0.0, 5.0, 0.0)], 1)?
+    bar.require_solid("bar")?
+    let f = bar.facts()
+    assert std.f64.abs(f.volume - 20.0) < 1e-9 && f.lo.len() < 1e-9 && f.hi.sub(v3(2.0, 5.0, 3.0)).len() < 1e-9
+    let post = sweep(ell, [v3(0.0, 0.0, 0.0), v3(0.0, 0.0, 5.0)], 1)?
+    assert post.facts().hi.sub(v3(2.0, 3.0, 5.0)).len() < 1e-9
+    // A closed square path makes a frame with mitered corners.
+    let around: Vec<V3> = [v3(0.0, 0.0, 0.0), v3(4.0, 0.0, 0.0), v3(4.0, 4.0, 0.0), v3(0.0, 4.0, 0.0), v3(0.0, 0.0, 0.0)]
+    let frame = sweep(square(0.5), around, 1)?
+    frame.require_solid("frame")?
+    assert std.f64.abs(frame.facts().volume - 16.0) < 1e-9
+    sweep(square(0.5), around, 8)?.require_solid("round frame")?
+
+    let screw = thread(1.0, 0.3, 2.0, 48)?
+    let g = screw.facts()
+    assert std.f64.abs(g.hi.z - 1.0) < 1e-9 && std.f64.abs(g.lo.z + 1.0) < 1e-9 && std.f64.abs(g.hi.x - 1.0) < 1e-3
+    assert g.volume < 2.0 * std.f64.PI && g.volume > 2.0 * std.f64.PI * 0.7
+    let nut = boolean(cone(2.0, 2.0, 1.0, 6)?, thread(1.02, 0.3, 2.0, 48)?, .Cut)?
+    // The screw goes through its nut without touching it.
+    assert (try boolean(nut, screw, .Intersect)).is_err()
+    assert (try thread(1.0, 2.0, 2.0, 48)).is_err()
+
+    let tray = shell(box(4.0, 4.0, 2.0, 0.0)?, 0.5, .Some(v3(0.0, 0.0, 1.0)))?
+    assert std.f64.abs(tray.facts().volume - (32.0 - 9.0 * 1.5)) < 1e-9
+    let hollow = shell(box(4.0, 4.0, 2.0, 0.3)?, 0.1, .None)?
+    hollow.require_solid("hollow")?
+    assert (try shell(box(4.0, 4.0, 2.0, 0.0)?, 1.0, .None)).is_err()
+    assert (try shell(bar, 0.1, .None)).is_err()
+
+    let cube = bevel(box(2.0, 2.0, 2.0, 0.0)?, 0.2, 1)?
+    // Twelve edges lose a triangular prism; at each corner three of them overlap.
+    assert cube.facts().tris == 60 && cube.facts().volume < 8.0 - 12.0 * 0.02 * 1.6 && cube.facts().volume > 8.0 - 12.0 * 0.02 * 2.0
+    let soft = bevel(cone(1.0, 1.0, 1.0, 32)?, 0.2, 4)?
+    assert std.f64.abs(soft.facts().hi.z - 0.5) < 1e-9
+    assert (try bevel(sphere(1.0, 32, 16)?, 0.1, 1)).is_err()
+
+    for word in ["ABCDEFGHIJKLM nopqrstuvwxyz", "0123456789", ".,:;!?-+=/_'\"#%()"] {
+        let m = lettering(word, 2.0, 0.0, 0.5)?
+        m.require_solid("text")?
+        let b = m.facts()
+        assert std.f64.abs(b.hi.y - 1.0) < 1e-6 && std.f64.abs(b.hi.x + b.lo.x) < 1e-6
+    }
+    assert (try lettering("a*b", 1.0, 0.0, 1.0)).is_err() && (try lettering("é", 1.0, 0.0, 1.0)).is_err() && (try lettering(" ", 1.0, 0.0, 1.0)).is_err()
+}

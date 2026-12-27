@@ -1,0 +1,52 @@
+namespace bloody3d
+
+test "viewer models pack small and keep names, sizes and materials" {
+    let s = Scene.new()
+    s.eval("a = box(2, 1, 1, at=(5, 0, 0)) | paint(box(1, 9, 9, at=(4, 0, 0)) | mat(\"w </script>\", color=(1, 1, 1), glass=0.5, pattern=\"carbon\"))\nb = sphere(1)")?
+    let parts = s.parts()
+    let data = viewer_model(parts)
+    let n = data[0].to_u64() + data[1].to_u64() * 256 + data[2].to_u64() * 65536
+    let head = std.text.from_utf8_slice(data[4..4 + n])?
+    assert n % 4 == 0 && data.len() % 4 == 0
+    for want in ["\"name\":\"a\"", "\"name\":\"b\"", "\"lo\":[4.0,-0.5,-0.5]", "\"hi\":[6.0,0.5,0.5]", "\"glass\":0.5", "\"pattern\":\"carbon\""] { assert head.contains(want) }
+    // Twelve bytes a vertex and two an index beat GLB's 24 and 4.
+    assert data.len() < write_glb(parts).len() / 2 + 2000
+    let page = viewer_html(parts)
+    assert page.starts_with("<!doctype html>") && page.contains(std.enc.base64_str(data, .Standard))
+    // The model is base64, so nothing in it can close its script tag; and the page loads nothing from elsewhere.
+    assert !page.contains("w </script>") && !page.contains("@MODEL@") && !page.contains("src=") && !page.contains("https://")
+}
+
+priv fn ask(mut live: Live, line: str, host: str) -> str needs { std.sys.Fs } {
+    std.text.from_utf8_lossy(live.answer("$line HTTP/1.1\r\n$host\r\n\r\n", 8080))
+}
+
+test "the view server reloads, keeps the last good model and answers only its own names" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("b3dview")?
+        defer std.r#test.TempDir.close_quiet(move t)
+        let path = t.join("a.b3d")?
+        let live = Live.new(path)
+        let me = "Host: 127.0.0.1:8080"
+        assert ask(mut live, "GET /state", me).contains("could not read")
+        assert ask(mut live, "GET /model", me).starts_with("HTTP/1.1 404")
+        std.sys.Fs.write_atomic(path, "a = box(1, 1, 1)")?
+        assert ask(mut live, "GET /state", me).ends_with("{\"version\":1,\"error\":\"\"}")
+        assert ask(mut live, "GET /state", "host: localhost:8080").contains("\"version\":1")
+        let good = ask(mut live, "GET /model", me)
+        assert good.contains("\"name\":\"a\"")
+        std.sys.Fs.write_atomic(path, "a = box(1, 1)")?
+        assert ask(mut live, "GET /state", me).ends_with("{\"version\":1,\"error\":\"line 1: box needs 'z'\"}")
+        assert ask(mut live, "GET /model", me) == good
+        std.sys.Fs.write_atomic(path, "a = box(1, 1, 2)")?
+        assert ask(mut live, "GET /state", me).contains("\"version\":2,\"error\":\"\"")
+        assert ask(mut live, "GET /", me).contains("<canvas")
+        for bad in ["Host: evil.example:8080", "Host: 127.0.0.1", "Host: 127.0.0.1:80", "X: 1", "Host: 127.0.0.1:8080\r\nHost: evil.example"] {
+            let r = ask(mut live, "GET /model", bad)
+            assert r.starts_with("HTTP/1.1 403") && !r.contains("name")
+        }
+        assert ask(mut live, "POST /state", me).starts_with("HTTP/1.1 405")
+        assert ask(mut live, "GET /../a.b3d", me).starts_with("HTTP/1.1 404")
+        assert ask(mut live, "", "").starts_with("HTTP/1.1 403")
+    }
+}

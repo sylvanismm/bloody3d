@@ -1,0 +1,71 @@
+/// Small 64-bit vector type (`pkg/math` is 32-bit only).
+namespace bloody3d
+
+@derive(Copy)
+pub struct V3 { pub x: f64, pub y: f64, pub z: f64 }
+
+pub fn v3(x: f64, y: f64, z: f64) -> V3 { V3 { x, y, z } }
+pub fn V3.add(a: V3, b: V3) -> V3 { v3(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn V3.sub(a: V3, b: V3) -> V3 { v3(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn V3.mul(a: V3, k: f64) -> V3 { v3(a.x * k, a.y * k, a.z * k) }
+pub fn V3.dot(a: V3, b: V3) -> f64 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn V3.cross(a: V3, b: V3) -> V3 {
+    v3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
+}
+pub fn V3.len(a: V3) -> f64 { std.f64.sqrt(a.dot(a)) }
+/// Unit vector, or zero when `a` is zero.
+pub fn V3.unit(a: V3) -> V3 {
+    let l = a.len()
+    if l > 0.0 { a.mul(1.0 / l) } else { a }
+}
+pub fn V3.min(a: V3, b: V3) -> V3 { v3(std.f64.min(a.x, b.x), std.f64.min(a.y, b.y), std.f64.min(a.z, b.z)) }
+pub fn V3.max(a: V3, b: V3) -> V3 { v3(std.f64.max(a.x, b.x), std.f64.max(a.y, b.y), std.f64.max(a.z, b.z)) }
+
+/// Axis-aligned bounds.
+@derive(Copy)
+pub struct Bounds { pub lo: V3, pub hi: V3 }
+
+pub fn Bounds.of(pts: [V3]) -> Bounds {
+    let inf = std.f64.INFINITY
+    let b = Bounds { lo: v3(inf, inf, inf), hi: v3(0.0 - inf, 0.0 - inf, 0.0 - inf) }
+    for p in pts {
+        b = Bounds { lo: b.lo.min(p), hi: b.hi.max(p) }
+    }
+    b
+}
+pub fn Bounds.overlaps(a: Bounds, b: Bounds, pad: f64) -> bool {
+    a.lo.x <= b.hi.x + pad && b.lo.x <= a.hi.x + pad && a.lo.y <= b.hi.y + pad && b.lo.y <= a.hi.y + pad
+        && a.lo.z <= b.hi.z + pad && b.lo.z <= a.hi.z + pad
+}
+
+/// Affine transform: columns `x`, `y`, `z` and translation `t`.
+pub struct Xf { pub x: V3, pub y: V3, pub z: V3, pub t: V3 }
+
+pub fn Xf.apply(m: Xf, p: V3) -> V3 { m.x.mul(p.x).add(m.y.mul(p.y)).add(m.z.mul(p.z)).add(m.t) }
+pub fn Xf.move_by(t: V3) -> Xf { Xf { x: v3(1.0, 0.0, 0.0), y: v3(0.0, 1.0, 0.0), z: v3(0.0, 0.0, 1.0), t } }
+pub fn Xf.scale_by(s: V3) -> Xf {
+    Xf { x: v3(s.x, 0.0, 0.0), y: v3(0.0, s.y, 0.0), z: v3(0.0, 0.0, s.z), t: v3(0.0, 0.0, 0.0) }
+}
+
+/// Sine and cosine of an angle in degrees, exact at multiples of 90.
+pub fn sin_cos_deg(deg: f64) -> (f64, f64) {
+    let r = std.f64.rem_euclid(deg, 360.0)
+    if r == 0.0 { return (0.0, 1.0) }
+    if r == 90.0 { return (1.0, 0.0) }
+    if r == 180.0 { return (0.0, -1.0) }
+    if r == 270.0 { return (-1.0, 0.0) }
+    std.f64.sin_cos(r * std.f64.PI / 180.0)
+}
+
+/// Rotation about X, then Y, then Z, in degrees.
+pub fn Xf.rotate(rx: f64, ry: f64, rz: f64) -> Xf {
+    let (sx, cx) = sin_cos_deg(rx)
+    let (sy, cy) = sin_cos_deg(ry)
+    let (sz, cz) = sin_cos_deg(rz)
+    Xf {
+        x: v3(cz * cy, sz * cy, 0.0 - sy)
+        y: v3(cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx)
+        z: v3(cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx)
+        t: v3(0.0, 0.0, 0.0)
+    }
+}

@@ -1,0 +1,153 @@
+/// The MCP server: one scene per session, changed by `eval` and written by `export`.
+namespace bloody3d
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct EvalArgs { code: str, reset: bool = false, view: str = "quad", focus: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct InspectArgs { part: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct ExportArgs { paths: Vec<str>, view: str = "quad", size: u64 = 1024, samples: u64 = 0, focus: str = "" }
+
+@derive(std.Json)
+@std.Json(deny_unknown_fields)
+priv struct RenderArgs { view: str = "iso", size: u64 = 960, samples: u64 = 32, focus: str = "" }
+
+const EVAL_SCHEMA: str = r#"{"type":"object","properties":{"code":{"type":"string","description":"The script. Names from earlier calls still exist."},"reset":{"type":"boolean","description":"Start from an empty scene."},"view":{"type":"string","description":"Preview image to return: quad (default), iso, front, right, top, none, or degrees around and up from the front, like 40,20."},"focus":{"type":"string","description":"Frame this part in the preview."}},"required":["code"],"additionalProperties":false}"#
+const INSPECT_SCHEMA: str = r#"{"type":"object","properties":{"part":{"type":"string","description":"One part; all by default."}},"additionalProperties":false}"#
+const EXPORT_SCHEMA: str = r#"{"type":"object","properties":{"paths":{"type":"array","items":{"type":"string"},"description":"Files inside the project folder, ending in .b3d, .glb, .stl, .png or .html."},"view":{"type":"string","description":"As for eval."},"size":{"type":"integer","minimum":64,"maximum":4096,"description":"PNG width; at most 2048 without samples."},"samples":{"type":"integer","minimum":0,"maximum":4096,"description":"0 is a quick preview. 64 or more is a path-traced 3:2 picture with real light and reflections; it can take a minute."},"focus":{"type":"string","description":"Frame this part; the others are still drawn."}},"required":["paths"],"additionalProperties":false}"#
+const RENDER_SCHEMA: str = r#"{"type":"object","properties":{"view":{"type":"string","description":"As for eval; iso by default."},"size":{"type":"integer","minimum":96,"maximum":1600,"description":"Width in pixels; 960 by default."},"samples":{"type":"integer","minimum":0,"maximum":256,"description":"0 is a quick preview, 16 a draft, 32 the default, 128 very clean. Time grows with it."},"focus":{"type":"string","description":"Frame this part to check its details; the others are still drawn."}},"additionalProperties":false}"#
+
+pub fn serve(root: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { Error } {
+    let home = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => fail Error { msg: "there is no folder '$root'" } }
+    if !(std.sys.Fs.exists(home) ?? false) { fail Error { msg: "there is no folder '$root'" } }
+    try {
+        let catalog = mcp.Catalog.new(mcp.Catalog.Spec {
+            tools: [
+                mcp.Tool.new("eval", "Run a bloody3d script. Returns facts for every part and a preview image. A failed script changes nothing.", mcp.Schema.parse(EVAL_SCHEMA)?)
+                mcp.Tool.new("inspect", "Size, bounds, volume, area and watertightness of the current parts.", mcp.Schema.parse(INSPECT_SCHEMA)?)
+                mcp.Tool.new("render", "Look at the current scene: returns a picture with real light and materials, whole or close up on one part.", mcp.Schema.parse(RENDER_SCHEMA)?)
+                mcp.Tool.new("export", "Write the current scene to .b3d, .glb, .stl, .png or .html files. Save a .b3d file, and save it again after each change: the user sees it in 3D in the bloody3d window, which follows the file. An .html file is a 3D viewer for a browser.", mcp.Schema.parse(EXPORT_SCHEMA)?)
+            ]
+        })?
+        let config = mcp.Session.Config.new("bloody3d", VERSION.clone())
+        config.instructions = .Some(SPEC)
+        let session = mcp.Session.new(config, move catalog)?
+        let runner = mcp.stdio.Runner.new()
+        let scene = Scene.new()
+        let script = ""
+        while runner.next(mut session)? is .Some(event) {
+            if event is .CallTool(call) {
+                let result = answer(mut scene, mut script, home, call)
+                let _ = session.reply_tool(call.id, result)
+            }
+        }
+    } catch {
+        mcp.Error { message, .. } => fail Error { msg: message }
+        mcp.stdio.Error { message, .. } => fail Error { msg: message }
+    }
+}
+
+/// `script` collects the code that made the scene, for .b3d files.
+priv fn answer(mut scene: Scene, mut script: str, home: str, call: mcp.Tool.Call) -> mcp.Tool.Result needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        match call.name {
+            "eval" => {
+                let a = call.decode<EvalArgs>()?
+                // Check the view before running, so a typo cannot change the scene.
+                let shown: Option<View> = if a.view == "none" { .None } else { .Some(View.parse(a.view)?) }
+                // A reset builds the new scene beside the old one, which stays until the new one works.
+                let fresh = Scene.new()
+                let undo = if a.reset { fresh.run(a.code)? } else { scene.run(a.code)? }
+                let content = try { if a.reset { eval_reply(mut fresh, shown, a.focus)? } else { eval_reply(mut scene, shown, a.focus)? } } catch {
+                    Error { msg } => {
+                        // A preview that cannot be drawn takes the run back too.
+                        if !a.reset { scene.undo(move undo) }
+                        fail Error { msg }
+                    }
+                }
+                if a.reset { scene.vars = std.mem.take(mut fresh.vars) }
+                script = if a.reset || script.is_empty() { a.code.clone() } else { "$script\n${a.code}" }
+                mcp.Tool.Result { content }
+            }
+            "inspect" => {
+                let a = call.decode<InspectArgs>()?
+                let parts = scene.lend_parts(a.part)
+                let facts = describe(parts)
+                scene.return_parts(move parts)
+                if facts.is_empty() { fail Error { msg: if a.part.is_empty() { "the scene has no parts" } else { "there is no part '${a.part}'" } } }
+                mcp.Tool.Result.text(facts)
+            }
+            "render" => {
+                let a = call.decode<RenderArgs>()?
+                if a.size > 1600 || a.samples > 256 { fail Error { msg: "render returns at most 1600 pixels and 256 samples; use export for more" } }
+                let shot = Shot { view: View.parse(a.view)?, size: a.size, samples: a.samples, focus: a.focus.clone() }
+                // The parts are lent, not copied, and go back whether or not the picture works.
+                let parts = scene.lend_parts()
+                let png = try { encode_as("render.png", parts, shot)? } catch { Error { msg } => {
+                    scene.return_parts(move parts)
+                    fail Error { msg }
+                } }
+                scene.return_parts(move parts)
+                mcp.Tool.Result { content: [.Image { data_base64: std.enc.base64_str(png, .Standard), mime_type: "image/png" }] }
+            }
+            "export" => {
+                let a = call.decode<ExportArgs>()?
+                if a.paths.is_empty() || a.paths.len() > 16 { fail Error { msg: "give 1 to 16 paths" } }
+                let shot = Shot { view: View.parse(a.view)?, size: a.size, samples: a.samples, focus: a.focus.clone() }
+                let targets = [inside(home, p)? for p in a.paths]
+                let parts = scene.lend_parts()
+                try { save_all(targets, parts, shot, script)? } catch { Error { msg } => {
+                    scene.return_parts(move parts)
+                    fail Error { msg }
+                } }
+                scene.return_parts(move parts)
+                mcp.Tool.Result.text("wrote ${std.text.join(targets, ", ")}")
+            }
+            _ => mcp.Tool.Result.error("unknown tool")
+        }
+    } catch {
+        Error { msg } => mcp.Tool.Result.error(msg)
+        bad => mcp.Tool.Result.error("bad arguments: ${bad.format()}")
+    }
+}
+
+/// The facts about a scene's parts, and a preview of them unless `shown` is none.
+priv fn eval_reply(mut scene: Scene, shown: Option<View>, focus: str) -> Vec<mcp.Content> needs { std.tasks.Tasks } fails { Error } {
+    let parts = scene.lend_parts()
+    let content = try { reply_for(parts, shown, focus)? } catch { Error { msg } => {
+        scene.return_parts(move parts)
+        fail Error { msg }
+    } }
+    scene.return_parts(move parts)
+    content
+}
+
+priv fn reply_for(parts: Vec<Part>, shown: Option<View>, focus: str) -> Vec<mcp.Content> needs { std.tasks.Tasks } fails { Error } {
+    let content: Vec<mcp.Content> = [.Text(if parts.is_empty() { "ok, no parts yet" } else { describe(parts) })]
+    if shown is .Some(view) {
+        if !parts.is_empty() {
+            let png = render_png(parts, view, 768, focus)?
+            content.push(.Image { data_base64: std.enc.base64_str(png, .Standard), mime_type: "image/png" })
+        }
+    }
+    content
+}
+
+/// Resolves `path` and refuses anything outside `home`, including through links.
+pub fn inside(home: str, path: str) -> str needs { std.sys.Fs } fails { Error } {
+    let asked = path.replace("\\", "/")
+    let absolute = asked.starts_with("/") || (asked.len() > 1 && asked.byte(1) == ':')
+    let full = std.sys.Fs.resolve(if absolute { asked } else { std.path.join(home, asked) }) catch { _ => fail Error { msg: "'$path' is not a usable path" } }
+    let base = home.replace("\\", "/")
+    let got = full.replace("\\", "/")
+    let prefix = if base.ends_with("/") { base.clone() } else { "$base/" }
+    if !got.starts_with(prefix) { fail Error { msg: "'$path' is outside the project folder" } }
+    // A colon after the drive letter would name a hidden Windows stream.
+    if got[prefix.len()..].contains(":") { fail Error { msg: "'$path' is not a usable path" } }
+    full
+}

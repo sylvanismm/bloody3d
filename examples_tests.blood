@@ -1,0 +1,115 @@
+namespace bloody3d
+
+/// Small parts that between them use most of the language, and the box that each must fill.
+test "parts build to their stated size" {
+    let want: Vec<(str, V3, V3, str)> = [
+        ("flange plate", v3(-2.0, -1.0, -0.2), v3(2.0, 1.0, 0.2), """
+            plate = box(4, 2, 0.4)
+              | cut(cyl(0.5, 1))
+              | cut(cyl(0.25, 1), at=[(-1.4,-0.5,0), (-1.4,0.5,0), (1.4,-0.5,0), (1.4,0.5,0)])
+            """)
+        ("l bracket", v3(-1.0, -0.5, -1.0), v3(1.0, 0.5, 1.0), """
+            bracket = box(2, 1, 0.4, z0=-1)
+              | add(box(0.4, 1, 2, at=(-0.8, 0, 0)))
+              | cut(cyl(0.25, 1, at=(0.4, 0, -0.8)))
+              | cut(cyl(0.25, 1) | rot(0, 90, 0) | move(-0.8, 0, 0.4))
+            """)
+        ("pipe tee", v3(-2.0, -0.6, -0.6), v3(2.0, 0.6, 2.0), """
+            # Join the outsides first, then cut both bores through everything.
+            tee = cyl(0.6, 4) | rot(0, 90, 0)
+              | add(cyl(0.5, 2, z0=0))
+              | cut(cyl(0.4, 5) | rot(0, 90, 0))
+              | cut(cyl(0.32, 3, z0=0))
+            """)
+        ("slotted block", v3(-1.5, -1.0, -0.6), v3(1.5, 1.0, 0.6), """
+            block = box(3, 2, 1.2)
+              | cut(box(4, 1, 1, z0=0.1))
+              | cut(cyl(0.25, 3) | rot(90, 0, 0) | move(0, 0, -0.2))
+            """)
+        ("stepped shaft", v3(-0.9, -0.9, 0.0), v3(0.9, 0.9, 3.6), """
+            shaft = revolve([
+                (0.9, 0), (0.9, 0.4), (0.5, 0.4), (0.5, 1.6), (0.75, 1.6), (0.75, 2.2),
+                (0.4, 2.2), (0.4, 3.2), (0.25, 3.2), (0.25, 3.6)
+              ], segs=48)
+            """)
+        ("table frame", v3(-1.2, -0.7, 0.0), v3(1.2, 0.7, 1.0), """
+            table = box(2.4, 1.4, 0.12, z0=0.88)
+              | add(box(0.12, 0.12, 0.88, z0=0), at=[(1.04,0.54,0), (-1.04,0.54,0), (1.04,-0.54,0), (-1.04,-0.54,0)])
+            """)
+        ("beveled enclosure", v3(-1.2, -0.8, 0.0), v3(1.2, 0.8, 1.0), """
+            r = 0.15
+            # One rounded corner with 3 segments, turned into place for each quarter.
+            _corner = [(r * cos(i * pi / 6), r * sin(i * pi / 6)) for i in range(4)]
+            _outline = ([(1.05 + p[0], 0.65 + p[1]) for p in _corner]
+              + [(-1.05 - p[1], 0.65 + p[0]) for p in _corner]
+              + [(-1.05 - p[0], -0.65 - p[1]) for p in _corner]
+              + [(1.05 + p[1], -0.65 - p[0]) for p in _corner])
+            enclosure = extrude(_outline, 0, 1)
+              | cut(box(2.1, 1.3, 2, z0=0.15))
+            """)
+        ("hex nut", v3(-1.0, -0.8660254, -0.4), v3(1.0, 0.8660254, 0.4), """
+            # With segs=6 a turned profile is a hexagon; the two sloped edges are the chamfers.
+            c = 0.1 / cos(pi / 6)
+            nut = revolve([(1 - c, -0.4), (1, -0.3), (1, 0.3), (1 - c, 0.4)], segs=6)
+              | cut(cyl(0.5, 2))
+            """)
+        ("pedestal bowl", v3(-1.0, -1.0, 0.0), v3(1.0, 1.0, 1.3), """
+            bowl = revolve([
+                (0.55, 0), (0.55, 0.15), (0.22, 0.15), (0.22, 0.6), (0.35, 0.6),
+                (0.62, 0.78), (0.86, 1.02), (1, 1.3), (0.9, 1.3), (0.77, 1.07), (0.55, 0.86), (0.3, 0.7), (0, 0.7)
+              ], segs=64)
+            """)
+        ("arched bridge", v3(-2.0, -0.6, 0.0), v3(2.0, 0.6, 1.6), """
+            b = 0.1
+            _round = [(b * sin(i * pi / 4), b * cos(i * pi / 4)) for i in range(3)]
+            # The end view and the side view, both with rounded top edges, crossed with each other.
+            _long = extrude([(-2, 0), (2, 0)] + [(1.9 + p[1], 1.5 + p[0]) for p in _round] + [(-1.9 - p[0], 1.5 + p[1]) for p in _round], -1, 1, plane="xz")
+            _wide = extrude([(-0.6, 0), (0.6, 0)] + [(0.5 + p[1], 1.5 + p[0]) for p in _round] + [(-0.5 - p[0], 1.5 + p[1]) for p in _round], -3, 3, plane="yz")
+            bridge = _long | intersect(_wide)
+              | cut(cyl(1.1, 3, segs=64) | rot(90, 0, 0))
+            """)
+        ("chess pawn", v3(-0.65, -0.65, 0.0), v3(0.65, 0.65, 2.4), """
+            _body = revolve([
+                (0.65, 0), (0.65, 0.2), (0.55, 0.2), (0.28, 0.7), (0.2, 1.4),
+                (0.36, 1.4), (0.36, 1.55), (0.2, 1.55), (0.2, 1.8)
+              ], segs=48)
+            pawn = _body
+              | add(sphere(0.38, segs=48, rings=24, at=(0, 0, 2.02)))
+            """)
+        ("threaded bolt", v3(-10.392305, -9.0, 0.0), v3(10.392305, 9.0, 47.5), """
+            # M12 bolt, 40 mm under the head, in millimetres. The head is at the bottom, the tip at the top.
+            r = 6
+            head_h = 7.5
+            # Corners of the hexagon are turned off, and the grade is engraved in the head.
+            _head = cyl(9 / cos(pi / 6), head_h, segs=6, z0=0)
+              | intersect(revolve([(8.6, 0), (10.6, 1.2), (10.6, head_h), (0, head_h)], segs=96))
+              | cut(text("M12", 4.2, -1, 0.5) | mirror(x, union=false) | move(0, 2.6, 0))
+              | cut(text("8.8", 4.2, -1, 0.5) | mirror(x, union=false) | move(0, -2.6, 0))
+            _shank = cyl(r - 0.06, 14, segs=96, z0=head_h - 0.5)
+            _thread = thread(r, 1.75, 28, segs=96, z0=head_h + 12)
+              | intersect(revolve([(6.5, 0), (6.5, head_h + 38.8), (4.9, head_h + 40), (0, head_h + 40)], segs=96))
+            bolt = _head
+              | add(cyl(8.3, 0.6, segs=96, z0=head_h - 0.2), _shank, _thread)
+            """)
+    ]
+    for w in want { fills(w.0, w.1, w.2, w.3)? }
+}
+
+test "the pocket radio example builds to its stated size" {
+    provide { std.sys.Host } {
+        fills("pocket radio", v3(-60.0, -24.0, 0.0), v3(60.0, 20.0, 118.0), std.sys.Fs.read_text("examples/pocket_radio.b3d")?)?
+    }
+}
+
+/// Runs a script and checks that its parts are solid and together reach from lo to hi.
+priv fn fills(name: str, lo: V3, hi: V3, script: str) fails { Error } {
+    let scene = Scene.new()
+    scene.eval(script)?
+    let all = Bounds.of([])
+    for p in scene.parts() {
+        p.mesh.require_solid(name)?
+        let b = Bounds.of(p.mesh.verts)
+        all = Bounds { lo: all.lo.min(b.lo), hi: all.hi.max(b.hi) }
+    }
+    if all.lo.sub(lo).len() > 1e-6 || all.hi.sub(hi).len() > 1e-6 { fail Error { msg: "$name has the wrong size" } }
+}

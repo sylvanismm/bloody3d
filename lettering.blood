@@ -1,0 +1,200 @@
+/// Solid lettering. Letters are drawn here as a few pen strokes each, on a grid 14 units high.
+namespace bloody3d
+
+/// Strokes of one character, separated by spaces. A point is two base-16 digits, x and y, on the
+/// middle of the pen. `!` keeps a corner sharp, `@` closes a stroke, and a single point is a dot.
+priv fn strokes(c: str) -> str {
+    match c {
+        "A" => "003c!5c!80 2464"
+        "B" => "@00!06!8680 @06!0c!7c76"
+        "C" => "8a8c0c008082"
+        "D" => "@00!0c!8c80"
+        "E" => "8c0c!00!80 0666"
+        "F" => "8c0c!00 0666"
+        "G" => "8a8c0c008086!56"
+        "H" => "000c 808c 0686"
+        "I" => "000c"
+        "J" => "6c600003"
+        "K" => "000c 058c 3780"
+        "L" => "0c00!80"
+        "M" => "000c 808c 1c447c"
+        "N" => "000c 808c 1c70"
+        "O" => "@000c8c80"
+        "P" => "@05!0c!8c85 0005"
+        "Q" => "@000c8c80 5380"
+        "R" => "@06!0c!8c86 0006 5580"
+        "S" => "8a8c0c0686800002"
+        "T" => "0c8c 4c40"
+        "U" => "0c00808c"
+        "V" => "0c30!50!8c"
+        "W" => "0c30!69!90!cc"
+        "X" => "0c80 008c"
+        "Y" => "0c468c 4640"
+        "Z" => "0c8c!00!80"
+        "0" => "@000c6c60"
+        "1" => "093c!30"
+        "2" => "0a0c8c8700!80"
+        "3" => "0a0c8c8636 3686800002"
+        "4" => "606c 686c!04!84"
+        "5" => "8c0c!07!87800002"
+        "6" => "8a8c0c04 @00078780"
+        "7" => "0c8c!30"
+        "8" => "@060c8c86 @00068680"
+        "9" => "02008088 @050c8c85"
+        "." => "00"
+        "," => "1200"
+        ":" => "02 08"
+        ";" => "28 2200"
+        "!" => "040c 00"
+        "?" => "0a0c7c763633 30"
+        "-" => "0656"
+        "+" => "0666 3339"
+        "=" => "0464 0868"
+        "/" => "006c"
+        "_" => "0080"
+        "'" => "090c"
+        "\"" => "090c 393c"
+        "#" => "203c 506c 0484 0888"
+        "%" => "@080c4c48 @6064a4a0 208c"
+        "(" => "2c090320"
+        ")" => "0c292300"
+        _ => ""
+    }
+}
+
+const CAP: f64 = 14.0
+const PEN: f64 = 1.0
+
+priv fn digit(c: u8) -> f64 { (if c >= 'a' { c - 'a' + 10 } else { c - '0' }).to_f64() }
+
+/// Text centered on the origin; `size` is the height of a capital letter. Small letters are drawn as capitals.
+pub fn lettering(text: str, size: f64, z0: f64, z1: f64) -> Mesh fails { Error } {
+    if text.len() > 64 { fail Error { msg: "text can have at most 64 characters" } }
+    if !(z1 > z0) { fail Error { msg: "text needs its end above its start" } }
+    let out = Mesh {}
+    let x: f64 = 0.0
+    let bytes: [u8] = text
+    if std.slice.any(bytes, { c => c >= 128 }) { fail Error { msg: "text draws plain letters, digits and punctuation only" } }
+    let caps = std.text.ascii_upper_str(text)
+    for i in 0..caps.len() {
+        let name = caps[i..i + 1].clone()
+        if name == " " {
+            x += 6.0
+            continue
+        }
+        let m = glyph(strokes(name), z0, z1) catch { Error { msg } => fail Error { msg: "text cannot draw '$name': $msg" } }
+        let box = Bounds.of(m.verts)
+        let placed = m.transform(Xf.move_by(v3(x - box.lo.x, 0.0, 0.0)))?
+        if out.tris.is_empty() { out = placed } else { out.append(placed) }
+        x += box.hi.x - box.lo.x + 1.4
+    }
+    if out.tris.is_empty() { fail Error { msg: "text needs at least one letter" } }
+    let box = Bounds.of(out.verts)
+    let k = size / CAP
+    out.transform(Xf { x: v3(k, 0.0, 0.0), y: v3(0.0, k, 0.0), z: v3(0.0, 0.0, 1.0), t: v3((box.lo.x + box.hi.x) * -0.5 * k, (CAP * 0.5 - PEN) * (0.0 - k), 0.0) })?
+}
+
+/// One character with its pen strokes joined, trimmed to the lines it stands between.
+priv fn glyph(code: str, z0: f64, z1: f64) -> Mesh fails { Error } {
+    if code.is_empty() { fail Error { msg: "it has A-Z, 0-9 and . , : ; ! ? - + = / _ ' \" # % ( )" } }
+    let out = Mesh {}
+    let right: f64 = 0.0
+    for part in code.split(" ") {
+        let b: [u8] = part
+        let closed = b[0] == '@'
+        let pts: Vec<P2> = []
+        let sharp: Vec<bool> = []
+        let i: u64 = if closed { 1 } else { 0 }
+        while i + 1 < b.len() {
+            let p = p2(digit(b[i]), digit(b[i + 1]))
+            pts.push(p)
+            right = std.f64.max(right, p.x)
+            i += 2
+            sharp.push(i < b.len() && b[i] == '!')
+            if i < b.len() && b[i] == '!' { i += 1 }
+        }
+        let m = pen(pts, sharp, closed, z0, z1)?
+        if out.tris.is_empty() { out = m } else { out = boolean(out, m, .Add)? }
+    }
+    // Slanted strokes end square to themselves; the lines cut them level.
+    let page = box(right + PEN * 2.0, CAP, (z1 - z0) * 3.0, 0.0)?.transform(Xf.move_by(v3(right * 0.5, CAP * 0.5 - PEN, (z0 + z1) * 0.5)))?
+    boolean(out, page, .Intersect)?
+}
+
+/// A pen stroke along `pts` as a solid, with round corners unless `sharp`.
+priv fn pen(pts: Vec<P2>, sharp: Vec<bool>, closed: bool, z0: f64, z1: f64) -> Mesh fails { Error } {
+    let n = pts.len()
+    if n == 1 { return extrude(box_outline(pts[0]), [], z0, z1, 0.0)? }
+    let line: Vec<P2> = []
+    for i in 0..n {
+        let p = pts[i]
+        if !closed && (i == 0 || i == n - 1) {
+            // Ends reach half a pen past their point.
+            let q = pts[if i == 0 { 1 } else { n - 2 }]
+            let k = PEN / std.f64.hypot(p.x - q.x, p.y - q.y)
+            line.push(p2(p.x + (p.x - q.x) * k, p.y + (p.y - q.y) * k))
+            continue
+        }
+        if sharp[i] {
+            line.push(p)
+            continue
+        }
+        let a = pts[(i + n - 1) % n]
+        let b = pts[(i + 1) % n]
+        let la = std.f64.hypot(a.x - p.x, a.y - p.y)
+        let lb = std.f64.hypot(b.x - p.x, b.y - p.y)
+        let ra = if !closed && i == 1 { la } else { la * 0.5 }
+        let rb = if !closed && i == n - 2 { lb } else { lb * 0.5 }
+        let t = std.f64.min(2.6, std.f64.min(ra, rb))
+        let from = p2(p.x + (a.x - p.x) * t / la, p.y + (a.y - p.y) * t / la)
+        let to = p2(p.x + (b.x - p.x) * t / lb, p.y + (b.y - p.y) * t / lb)
+        // A conic arc that is a true circle: the middle weight is the cosine of half the turn.
+        let w = std.f64.sqrt(std.f64.max(0.0, 0.5 - 0.5 * ((a.x - p.x) * (b.x - p.x) + (a.y - p.y) * (b.y - p.y)) / (la * lb)))
+        // The inside of the pen needs a radius of its own.
+        if t * w < PEN * 1.1 * std.f64.sqrt(1.0 - w * w) {
+            line.push(p)
+            continue
+        }
+        for k in 0..=6 {
+            let s = k.to_f64() / 6.0
+            let (c0, c1, c2) = ((1.0 - s) * (1.0 - s), 2.0 * s * (1.0 - s) * w, s * s)
+            let sum = c0 + c1 + c2
+            line.push(p2((from.x * c0 + p.x * c1 + to.x * c2) / sum, (from.y * c0 + p.y * c1 + to.y * c2) / sum))
+        }
+    }
+    let left = beside(line, closed, PEN)
+    let other = beside(line, closed, 0.0 - PEN)
+    if closed {
+        let ids = [i.to_u32() for i in 0..left.len()]
+        let wide = std.f64.abs(loop_area(left, ids)) > std.f64.abs(loop_area(other, ids))
+        return if wide { extrude(left, [other], z0, z1, 0.0)? } else { extrude(other, [left], z0, z1, 0.0)? }
+    }
+    other.reverse()
+    for p in other { left.push(p) }
+    extrude(left, [], z0, z1, 0.0)?
+}
+
+priv fn box_outline(c: P2) -> Vec<P2> { [p2(c.x - PEN, c.y - PEN), p2(c.x + PEN, c.y - PEN), p2(c.x + PEN, c.y + PEN), p2(c.x - PEN, c.y + PEN)] }
+
+/// The line shifted sideways by `by`, with mitered corners. Points that repeat are dropped.
+priv fn beside(given: Vec<P2>, closed: bool, by: f64) -> Vec<P2> {
+    let line: Vec<P2> = []
+    for i in 0..given.len() {
+        let q = if i > 0 { given[i - 1] } else { given[given.len() - 1] }
+        if (i == 0 && !closed) || std.f64.hypot(given[i].x - q.x, given[i].y - q.y) > 1e-6 { line.push(given[i]) }
+    }
+    let n = line.len()
+    let out: Vec<P2> = []
+    for i in 0..n {
+        let p = line[i]
+        let a = if i > 0 || closed { line[(i + n - 1) % n] } else { p2(p.x * 2.0 - line[1].x, p.y * 2.0 - line[1].y) }
+        let b = if i + 1 < n || closed { line[(i + 1) % n] } else { p2(p.x * 2.0 - a.x, p.y * 2.0 - a.y) }
+        let la = std.f64.hypot(p.x - a.x, p.y - a.y)
+        let lb = std.f64.hypot(b.x - p.x, b.y - p.y)
+        let na = p2((a.y - p.y) / la, (p.x - a.x) / la)
+        let nb = p2((p.y - b.y) / lb, (b.x - p.x) / lb)
+        let k = by / (1.0 + na.x * nb.x + na.y * nb.y)
+        out.push(p2(p.x + (na.x + nb.x) * k, p.y + (na.y + nb.y) * k))
+    }
+    out
+}

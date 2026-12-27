@@ -1,0 +1,265 @@
+/// The picture in the desktop window: the model on a white studio floor, in perspective, with soft
+/// shadows. The light is worked out once for each model, so turning it stays quick.
+namespace bloody3d
+
+/// Directions the sky light comes from, and the width of the depth map seen from each.
+const LAMPS: u64 = 40
+const MAP: u64 = 192
+/// The floor's shadow is a picture of this width, covering this many times the model's reach.
+const FLOOR: u64 = 192
+const SPREAD: f64 = 2.4
+/// How far away the camera stands, as a multiple of the model's reach.
+const AWAY: f64 = 5.0
+
+/// The light around a model: where it is, how far it reaches, and what blocks the sky.
+pub struct Stage {
+    pub mid: V3
+    pub reach: f64
+    ground: f64
+    lamps: Vec<(V3, V3, V3)> = []
+    /// For each lamp, the height of the nearest surface to it, over a square of `MAP` by `MAP`.
+    maps: Vec<u16> = []
+    /// 1 where the floor sees the whole sky.
+    floor: Vec<f32> = []
+}
+
+/// Lamps spread over the sky, closer together overhead, where more of the light comes from.
+priv fn sky() -> Vec<(V3, V3, V3)> {
+    let out: Vec<(V3, V3, V3)> = []
+    for i in 0..LAMPS {
+        let z = std.f64.sqrt(1.0 - 0.92 * (i.to_f64() + 0.5) / LAMPS.to_f64())
+        let (s, c) = std.f64.sin_cos(i.to_f64() * 2.399963229728653)
+        let flat = std.f64.sqrt(1.0 - z * z)
+        let to = v3(c * flat, s * flat, z)
+        let right = v3(0.0, 0.0, 1.0).cross(to).unit()
+        out.push((right, to.cross(right), to))
+    }
+    out
+}
+
+/// The light around a model, in the model's own measures (from its origin).
+pub fn Stage.of(model: Model, hidden: Vec<bool>) -> Stage needs { std.tasks.Tasks } {
+    let inf = std.f64.INFINITY
+    let box = Bounds { lo: v3(inf, inf, inf), hi: v3(0.0 - inf, 0.0 - inf, 0.0 - inf) }
+    for i in 0..model.points.len() / 3 {
+        let v = model.at(i)
+        box = Bounds { lo: box.lo.min(v), hi: box.hi.max(v) }
+    }
+    let mid = box.lo.add(box.hi).mul(0.5)
+    let reach = box.hi.sub(box.lo).len() * 0.5
+    let l = Stage { mid, reach, ground: box.lo.z, lamps: sky() }
+    let maps: Vec<u16> = Vec.filled(LAMPS * MAP * MAP, 0u16)
+    let k = (MAP / 2).to_f64() / reach
+    std.tasks.par_for_chunks_mut(mut maps, MAP * MAP) { i, mut map =>
+        let (right, up, to) = l.lamps[i]
+        for n in 0..model.names.len() {
+            if n < hidden.len() && hidden[n] { continue }
+            for t in model.first_tri[n].to_u64()..model.first_tri[n + 1].to_u64() {
+                // Glass lets the light through.
+                if model.is_glass(t) { continue }
+                // Worked out for each corner as it comes: a list of all the points per lamp would cost more memory.
+                let at = [{ let v = model.at(model.corners[t * 3 + c].to_u64()).sub(mid); v3((v.dot(right) + reach) * k, (v.dot(up) + reach) * k, (v.dot(to) / reach + 1.0) * 32767.0) } for c in 0u64..3]
+                mark(mut map, at[0], at[1], at[2])
+            }
+        }
+    }
+    l.maps = maps
+    let floor: Vec<f32> = Vec.filled(FLOOR * FLOOR, 1.0f32)
+    let cell = 2.0 * SPREAD * reach / FLOOR.to_f64()
+    std.tasks.par_for_chunks_mut(mut floor, FLOOR) { y, mut row =>
+        for x in 0..row.len() {
+            let dx = (x.to_f64() + 0.5) * cell - SPREAD * reach
+            let dy = (y.to_f64() + 0.5) * cell - SPREAD * reach
+            // Far out only a lamp or two is blocked, which would show as streaks, so the shadow fades.
+            let near = 1.0 - std.f64.smoothstep(0.7, 1.7, std.f64.sqrt(dx * dx + dy * dy) / reach)
+            row[x] = (1.0 - (1.0 - l.open_sky(v3(mid.x + dx, mid.y + dy, box.lo.z), v3(0.0, 0.0, 1.0), 1)) * near).to_f32()
+        }
+    }
+    for _ in 0..5 { floor = soften(floor) }
+    l.floor = floor
+    l
+}
+
+/// Raises the map to this triangle wherever it is nearer to the lamp.
+priv fn mark(mut map: [u16], a: V3, b: V3, c: V3) {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    // Only the lit side matters, and it is the one that turns this way.
+    if !(area > 0.0) { return }
+    let inv = 1.0 / area
+    let lim = (MAP - 1).to_f64()
+    let x0 = std.f64.clamp(std.f64.floor(std.f64.min(a.x, std.f64.min(b.x, c.x))), 0.0, lim).to_u64()
+    let x1 = std.f64.clamp(std.f64.floor(std.f64.max(a.x, std.f64.max(b.x, c.x))), 0.0, lim).to_u64()
+    let y0 = std.f64.clamp(std.f64.floor(std.f64.min(a.y, std.f64.min(b.y, c.y))), 0.0, lim).to_u64()
+    let y1 = std.f64.clamp(std.f64.floor(std.f64.max(a.y, std.f64.max(b.y, c.y))), 0.0, lim).to_u64()
+    for y in y0..=y1 {
+        let py = y.to_f64() + 0.5
+        for x in x0..=x1 {
+            let px = x.to_f64() + 0.5
+            let wa = ((c.x - b.x) * (py - b.y) - (c.y - b.y) * (px - b.x)) * inv
+            let wb = ((a.x - c.x) * (py - c.y) - (a.y - c.y) * (px - c.x)) * inv
+            let wc = 1.0 - wa - wb
+            if wa < 0.0 || wb < 0.0 || wc < 0.0 { continue }
+            let z = std.f64.clamp(a.z * wa + b.z * wb + c.z * wc, 0.0, 65534.0).to_u16()
+            if z > map[y * MAP + x] { map[y * MAP + x] = z }
+        }
+    }
+}
+
+priv fn soften(src: Vec<f32>) -> Vec<f32> {
+    let out = src.clone()
+    for y in 1..FLOOR - 1 {
+        for x in 1..FLOOR - 1 {
+            let sum: f32 = 0.0
+            for j in 0..3 {
+                for i in 0..3 { sum += src[(y + j - 1) * FLOOR + x + i - 1] }
+            }
+            out[y * FLOOR + x] = sum / 9.0
+        }
+    }
+    out
+}
+
+/// The share of the light that reaches a point of a surface facing `n`, from 0 to 1. Asks every
+/// `every`th lamp.
+pub fn Stage.open_sky(l: Stage, p: V3, n: V3, every: u64) -> f64 {
+    let k = (MAP / 2).to_f64() / l.reach
+    // A step off the surface keeps it from shading itself where the map is coarse.
+    let q = p.sub(l.mid).add(n.mul(2.0 / k))
+    // Light from below comes off the floor, which is white but in the model's own shade.
+    let below = std.f64.max(0.0, 0.0 - n.z) * 8.0 / every.to_f64()
+    let all = below
+    let got = below * 0.55
+    for j in 0..LAMPS / every {
+        let i = j * every
+        let (right, up, to) = l.lamps[i]
+        let face = n.dot(to)
+        if face <= 0.0 { continue }
+        all += face
+        let x = std.f64.floor((q.dot(right) + l.reach) * k)
+        let y = std.f64.floor((q.dot(up) + l.reach) * k)
+        if x < 0.0 || y < 0.0 || x >= MAP.to_f64() || y >= MAP.to_f64() || (q.dot(to) / l.reach + 1.0) * 32767.0 + 160.0 >= l.maps[(i * MAP + y.to_u64()) * MAP + x.to_u64()].to_f64() { got += face }
+    }
+    if all > 0.0 { got / all } else { 1.0 }
+}
+
+/// How bright the floor is at a point, blended between the four nearest measurements.
+priv fn Stage.floor_at(l: Stage, x: f64, y: f64) -> f64 {
+    let k = FLOOR.to_f64() / (2.0 * SPREAD * l.reach)
+    let fx = (x - l.mid.x + SPREAD * l.reach) * k - 0.5
+    let fy = (y - l.mid.y + SPREAD * l.reach) * k - 0.5
+    let lim = (FLOOR - 1).to_f64()
+    if !(fx >= 0.0 && fy >= 0.0 && fx < lim && fy < lim) { return 1.0 }
+    let i = fy.to_u64() * FLOOR + fx.to_u64()
+    let u = fx - std.f64.floor(fx)
+    let v = fy - std.f64.floor(fy)
+    (l.floor[i].to_f64() * (1.0 - u) + l.floor[i + 1].to_f64() * u) * (1.0 - v) + (l.floor[i + FLOOR].to_f64() * (1.0 - u) + l.floor[i + FLOOR + 1].to_f64() * u) * v
+}
+
+/// How much larger something looks for being `z` nearer than the middle.
+priv fn nearer(away: f64, z: f64) -> f64 { away / std.f64.max(away - z, away * 0.1) }
+
+/// A camera that fits the whole model into `w` by `h`, looking at its middle.
+pub fn Stage.fit(l: Stage, axes: (V3, V3, V3), model: Model, w: f64, h: f64) -> Sight {
+    let (right, up, back) = axes
+    let inf = std.f64.INFINITY
+    let lo = v3(inf, inf, 0.0)
+    let hi = v3(0.0 - inf, 0.0 - inf, 0.0)
+    for i in 0..model.points.len() / 3 {
+        let q = model.at(i).sub(l.mid)
+        let k = nearer(l.reach * AWAY, q.dot(back))
+        let s = v3(q.dot(right) * k, q.dot(up) * k, 0.0)
+        lo = lo.min(s)
+        hi = hi.max(s)
+    }
+    Sight { right, up, back, mid: v3(l.mid.dot(right) + (lo.x + hi.x) * 0.5, l.mid.dot(up) + (lo.y + hi.y) * 0.5, l.mid.dot(back)), scale: std.f64.min(w / (hi.x - lo.x), h / (hi.y - lo.y)) }
+}
+
+/// The studio behind the model: the same white all along the top, where it meets the title bar.
+pub fn backdrop(x: f64, y: f64) -> f64 {
+    let dx = x - 0.5
+    0.90 - 0.20 * y * y + 0.30 * y * (1.0 - y) * std.f64.max(0.0, 1.0 - 4.0 * dx * dx)
+}
+
+/// Picture rows drawn at a time.
+/// Each thread keeps samples for this many rows at a time.
+const STRIP_ROWS: u64 = 4
+
+/// Draws a picture of `w` by `h` pixels. The middle of the view is `shift` pixels right of the
+/// middle of the picture, to leave room for the panel.
+pub fn draw_stage(l: Stage, model: Model, hidden: Vec<bool>, sight: Sight, shift: f64, detail: u64, w: u64, h: u64, mut pixels: [u8]) needs { std.tasks.Tasks } {
+    let sw = w * detail
+    let scale = sight.scale * detail.to_f64()
+    let away = l.reach * AWAY
+    let ox = (w.to_f64() * 0.5 + shift) * detail.to_f64()
+    let oy = h.to_f64() * 0.5 * detail.to_f64()
+    let spots: Vec<f32> = Vec.with_capacity(model.points.len())
+    for i in 0..model.points.len() / 3 {
+        let v = model.at(i)
+        let z = v.dot(sight.back) - sight.mid.z
+        let k = nearer(away, z) * scale
+        spots.push((ox + (v.dot(sight.right) - sight.mid.x) * k).to_f32())
+        spots.push((oy - (v.dot(sight.up) - sight.mid.y) * k).to_f32())
+        spots.push((z * k).to_f32())
+    }
+    let up_cam = v3(sight.right.z, sight.up.z, sight.back.z)
+    let mid = sight.right.mul(sight.mid.x).add(sight.up.mul(sight.mid.y)).add(sight.back.mul(sight.mid.z))
+    let eye = mid.add(sight.back.mul(away))
+    let share = 1.0 / (detail * detail).to_f64()
+    let (starts, list) = strip_lists(model, hidden, spots, STRIP_ROWS * detail, 0, (h + STRIP_ROWS - 1) / STRIP_ROWS)
+    let bytes = srgb_table()
+    std.tasks.par_for_chunks_mut(mut pixels, w * 4 * STRIP_ROWS) { strip, mut out =>
+        let from = strip * STRIP_ROWS
+        let rows = out.len() / (w * 4)
+        let buf = sample_rows(model, list[starts[strip].to_u64()..starts[strip + 1].to_u64()], spots, sw, from * detail, rows * detail, sight.right, sight.up, sight.back, true)
+        for y in 0..rows {
+            let last_mat: u32 = 0
+            let last_n = v3(0.0, 0.0, 0.0)
+            let light: f64 = 1.0
+            for x in 0..w {
+                let sum = v3(0.0, 0.0, 0.0)
+                let back: f64 = -1.0
+                // The light is measured again for each pixel, or, while the model moves and the
+                // picture is coarse anyway, for each pair of pixels.
+                if detail > 1 || x % 2 == 0 { last_mat = 0 }
+                for k in 0..detail * detail {
+                    let sx = x * detail + k % detail
+                    let sy = y * detail + k / detail
+                    let px = buf[sy * sw + sx]
+                    let u = (sx.to_f64() + 0.5 - ox) / scale
+                    let v = (oy - (from * detail + sy).to_f64() - 0.5) / scale
+                    if px.mat == 0 {
+                        // The samples of one pixel see nearly the same spot of the floor.
+                        if back < 0.0 {
+                            back = backdrop(x.to_f64() / w.to_f64(), (from + y).to_f64() / h.to_f64())
+                            let ray = mid.add(sight.right.mul(u)).add(sight.up.mul(v)).sub(eye)
+                            let t = (l.ground - eye.z) / ray.z
+                            if t > 0.0 {
+                                let open = l.floor_at(eye.x + ray.x * t, eye.y + ray.y * t)
+                                back *= 0.12 + 0.88 * open
+                            }
+                        }
+                        sum = sum.add(v3(back, back, back))
+                        continue
+                    }
+                    // Samples on the same smooth piece share one measurement of the light.
+                    let seen = px.normal()
+                    if px.mat != last_mat || seen.dot(last_n) < 0.98 {
+                        last_mat = px.mat
+                        last_n = seen
+                        let zk = px.z.to_f64() / scale
+                        let near = 1.0 + zk / away
+                        let n = sight.right.mul(seen.x).add(sight.up.mul(seen.y)).add(sight.back.mul(seen.z))
+                        let p = mid.add(sight.right.mul(u / near)).add(sight.up.mul(v / near)).add(sight.back.mul(zk / near))
+                        light = 0.22 + 0.78 * l.open_sky(p, n, if detail == 1 { 2 } else { 1 })
+                    }
+                    let m = model.mats[px.mat.to_u64()]
+                    sum = sum.add(shade(px, m, up_cam).mul(light)).add(v3(m.r, m.g, m.b).mul(std.f64.min(1.0, m.glow)))
+                }
+                let o = (y * w + x) * 4
+                out[o] = table_srgb(bytes, sum.x * share)
+                out[o + 1] = table_srgb(bytes, sum.y * share)
+                out[o + 2] = table_srgb(bytes, sum.z * share)
+            }
+        }
+    }
+}

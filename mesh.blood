@@ -1,0 +1,145 @@
+/// Triangle solids with planar faces, plus the checks every result must pass.
+namespace bloody3d
+
+/// Any modeling, script or export problem, in words the caller can act on.
+pub struct Error { pub msg: str }
+
+pub struct Material {
+    /// Empty when the script never set a material.
+    pub name: str = ""
+    pub r: f64 = 0.72
+    pub g: f64 = 0.74
+    pub b: f64 = 0.78
+    pub metallic: f64 = 0.0
+    pub roughness: f64 = 0.6
+    /// A clear, glossy layer on top, like car paint.
+    pub coat: f64 = 0.0
+    /// How much light passes through, like glass.
+    pub glass: f64 = 0.0
+    /// Light given off, as a multiple of the color.
+    pub glow: f64 = 0.0
+    /// Fine surface detail that is drawn, not modeled, so it costs no triangles: one of `PATTERNS`, or empty.
+    pub pattern: str = ""
+    /// Length of one repeat of the pattern.
+    pub pattern_size: f64 = 0.02
+}
+
+pub const PATTERNS: [str; 5] = ["carbon", "brushed", "knurl", "grain", "flakes"]
+
+/// A flat region: plane `n . p = d` and an index into `Mesh.mats`.
+@derive(Copy)
+pub struct Face { pub n: V3, pub d: f64, pub mat: u32 }
+
+@derive(Copy)
+pub struct Tri { pub a: u32, pub b: u32, pub c: u32, pub face: u32 }
+
+pub struct Mesh {
+    pub verts: Vec<V3> = []
+    pub tris: Vec<Tri> = []
+    pub faces: Vec<Face> = []
+    pub mats: Vec<Material> = []
+}
+
+/// Measured properties of a solid.
+pub struct Facts {
+    pub tris: u64
+    pub verts: u64
+    /// Edges without a partner: holes in the surface.
+    pub open_edges: u64
+    /// Edges shared by more than two triangles.
+    pub shared_edges: u64
+    pub volume: f64
+    pub area: f64
+    pub lo: V3
+    pub hi: V3
+}
+
+pub const MAX_TRIS: u64 = 200_000
+
+pub fn Mesh.corners(m: Mesh, t: Tri) -> (V3, V3, V3) { (m.verts[t.a.to_u64()], m.verts[t.b.to_u64()], m.verts[t.c.to_u64()]) }
+
+pub fn edge_key(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+pub fn Mesh.facts(m: Mesh) -> Facts {
+    let edges: Map<u64, u32> = Map.with_capacity(m.tris.len() * 3)
+    let volume = 0.0
+    let area = 0.0
+    let box = Bounds.of(m.verts)
+    // Measured from the middle of the solid, so parts far from the origin keep their precision.
+    let mid = box.lo.add(box.hi).mul(0.5)
+    for t in m.tris {
+        let (a, b, c) = m.corners(t)
+        let n = b.sub(a).cross(c.sub(a))
+        volume += a.sub(mid).dot(n) / 6.0
+        area += n.len() * 0.5
+        for k in [edge_key(t.a, t.b), edge_key(t.b, t.c), edge_key(t.c, t.a)] {
+            edges.insert(k, (edges.get_cloned(k) ?? 0) + 1)
+        }
+    }
+    let open: u64 = 0
+    let shared: u64 = 0
+    let keys = edges.keys_view()
+    let counts = edges.values_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        let back = edges.get_cloned((k << 32) | (k >> 32)) ?? 0
+        if back != counts[i] { open += 1 } else if back > 1 { shared += 1 }
+    }
+    Facts { tris: m.tris.len(), verts: m.verts.len(), open_edges: open, shared_edges: shared, volume, area, lo: box.lo, hi: box.hi }
+}
+
+/// Refuses anything that is not a closed solid with a positive volume.
+pub fn Mesh.require_solid(m: Mesh, what: str) fails { Error } {
+    if m.tris.is_empty() { fail Error { msg: "$what left nothing behind" } }
+    if m.tris.len() > MAX_TRIS { fail Error { msg: "$what has ${m.tris.len()} triangles; the limit is $MAX_TRIS" } }
+    let f = m.facts()
+    if f.open_edges > 0 {
+        fail Error { msg: "$what is not watertight (${f.open_edges} open edges); shift or resize one shape slightly so surfaces clearly overlap or clearly miss" }
+    }
+    if f.shared_edges > 0 {
+        fail Error { msg: "$what touches itself along ${f.shared_edges} edges; overlap the shapes or leave a gap" }
+    }
+    if !(f.volume > 0.0) { fail Error { msg: "$what has no volume" } }
+}
+
+/// Moves every vertex; mirrored results are turned right side out again.
+pub fn Mesh.transform(m: Mesh, xf: Xf) -> Mesh fails { Error } {
+    let det = xf.x.dot(xf.y.cross(xf.z))
+    if !std.f64.is_finite(det) || det == 0.0 { fail Error { msg: "scale factors must be finite and not zero" } }
+    // Cofactor columns carry normals correctly through uneven scaling.
+    let cx = xf.y.cross(xf.z)
+    let cy = xf.z.cross(xf.x)
+    let cz = xf.x.cross(xf.y)
+    let s = std.f64.signum(det)
+    let verts = [xf.apply(p) for p in m.verts]
+    let faces: Vec<Face> = Vec.with_capacity(m.faces.len())
+    for f in m.faces {
+        let n = cx.mul(f.n.x).add(cy.mul(f.n.y)).add(cz.mul(f.n.z)).unit().mul(s)
+        faces.push(Face { n, d: n.dot(xf.apply(f.n.mul(f.d))), mat: f.mat })
+    }
+    let tris = [if det < 0.0 { Tri { a: t.a, b: t.c, c: t.b, face: t.face } } else { t } for t in m.tris]
+    Mesh { verts, tris, faces, mats: m.mats.clone() }
+}
+
+/// Finds or adds a material and returns its index.
+pub fn material_index(mut mats: Vec<Material>, m: Material) -> u32 {
+    for i in 0..mats.len() {
+        let o = mats[i]
+        if o.name == m.name && o.r == m.r && o.g == m.g && o.b == m.b && o.metallic == m.metallic && o.roughness == m.roughness && o.coat == m.coat
+            && o.glass == m.glass && o.glow == m.glow && o.pattern == m.pattern && o.pattern_size == m.pattern_size {
+            return i.to_u32()
+        }
+    }
+    mats.push(m.clone())
+    (mats.len() - 1).to_u32()
+}
+
+/// Puts two solids that do not touch into one mesh.
+pub fn Mesh.append(mut m: Mesh, other: Mesh) {
+    let dv = m.verts.len().to_u32()
+    let df = m.faces.len().to_u32()
+    let map = [material_index(mut m.mats, x) for x in other.mats]
+    for p in other.verts { m.verts.push(p) }
+    for f in other.faces { m.faces.push(Face { n: f.n, d: f.d, mat: map[f.mat.to_u64()] }) }
+    for t in other.tris { m.tris.push(Tri { a: t.a + dv, b: t.b + dv, c: t.c + dv, face: t.face + df }) }
+}

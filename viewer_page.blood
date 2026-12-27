@@ -1,0 +1,529 @@
+/// The viewer page: plain HTML, CSS and WebGL2 with no outside files, so it opens offline.
+/// `@MODEL@` is where a saved page carries its model; a served page asks the server for it.
+namespace bloody3d
+
+pub const VIEWER_PAGE: str = r##"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'none'">
+<title>bloody3d viewer</title>
+<style>
+:root{--bg:#1b1c1e;--line:#34363a;--text:#ecebe7;--dim:#a3a5aa;--mark:#f0b429;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{display:grid;grid-template:auto minmax(0,1fr)/minmax(0,1fr) 19rem;background:var(--bg);color:var(--text);font:14px/1.45 system-ui,"Segoe UI",Roboto,sans-serif;overflow:hidden}
+button,input,select{font:inherit;color:inherit}
+button{background:none;border:1px solid transparent;border-radius:5px;padding:.3rem .55rem;min-height:2rem;cursor:pointer}
+button:hover{background:#2a2c30}
+button[aria-pressed=true]{background:var(--mark);color:#1b1c1e}
+:focus-visible{outline:2px solid var(--mark);outline-offset:1px}
+[hidden]{display:none!important}
+#bar{grid-column:1/-1;display:flex;flex-wrap:wrap;gap:.15rem;padding:.35rem .5rem;border-bottom:1px solid var(--line)}
+#bar hr{border:0;border-left:1px solid var(--line);margin:.3rem .35rem}
+#stage{position:relative;min-width:0;min-height:0;background:#6d6e71}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none;cursor:grab;display:block}
+canvas:focus-visible{outline-offset:-3px}
+canvas.measuring{cursor:crosshair}
+#over{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#over line{stroke:var(--mark);stroke-width:2}
+#over circle{fill:var(--mark);stroke:#1b1c1e;stroke-width:1.5}
+#over text{fill:#fff;stroke:#1b1c1e;stroke-width:4;paint-order:stroke;font-weight:600;text-anchor:middle}
+#note{position:absolute;left:.75rem;right:.75rem;bottom:.75rem;display:flex;flex-direction:column;align-items:flex-start;gap:.4rem;pointer-events:none}
+#note>*{background:var(--bg);border-radius:5px;padding:.4rem .7rem;margin:0;max-width:100%;overflow-wrap:anywhere;white-space:pre-wrap}
+#bad{border-left:4px solid #e5534b}
+#side{overflow:auto;border-left:1px solid var(--line);padding:.75rem;min-height:0}
+h2{font-size:1rem;font-weight:600;margin:0}
+section+section{border-top:1px solid var(--line);margin-top:.8rem;padding-top:.8rem}
+.row{display:flex;align-items:center;gap:.35rem}
+.row h2{flex:1}
+ul{list-style:none;margin:.35rem 0 0;padding:2px;max-height:45vh;overflow:auto}
+li{display:flex;align-items:center}
+li input{width:1.15rem;height:1.15rem;margin:.4rem;accent-color:var(--mark);flex:none}
+li .name{flex:1;min-width:0;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+li.off .name{color:var(--dim)}
+li .act{color:var(--dim);padding:.3rem .4rem}
+li .act:hover,li .act:focus-visible{color:var(--text)}
+dl{display:grid;grid-template-columns:auto 1fr;gap:.2rem .8rem;margin:.4rem 0 0;font-variant-numeric:tabular-nums}
+dt{color:var(--dim)}
+dd{margin:0;overflow-wrap:anywhere}
+.chip{display:inline-block;width:.8em;height:.8em;border-radius:2px;margin-right:.4em;border:1px solid #777}
+p{margin:.35rem 0 0;color:var(--dim)}
+#cut input[type=range]{width:100%;accent-color:var(--mark);min-height:2rem}
+#cut select{background:#2a2c30;border:1px solid var(--line);border-radius:5px;padding:.25rem;min-height:2rem}
+@media(max-width:44rem){
+body{grid-template:auto minmax(0,1fr) minmax(0,38%)/minmax(0,1fr)}
+ul{max-height:none}
+#side{border-left:0;border-top:1px solid var(--line)}
+button{min-height:2.5rem}
+li input{width:1.4rem;height:1.4rem}
+}
+</style>
+</head>
+<body>
+<nav id="bar" aria-label="View tools">
+<button data-view="0,0" title="Key 1">Front</button><button data-view="90,0" title="Key 2">Right</button><button data-view="0,89" title="Key 3">Top</button><button data-view="32,32" title="Key 4">Iso</button><button id="fit" title="Key F">Fit</button><hr>
+<button id="wire" aria-pressed="false" title="Key W">Wireframe</button><button id="section" aria-pressed="false" title="Key S">Section</button><button id="measure" aria-pressed="false" title="Key M">Measure</button><hr>
+<button id="copy" title="Copies the camera as a --view option for bloody3d">Copy view</button>
+</nav>
+<div id="stage">
+<canvas id="gl" tabindex="0" aria-label="3D model. Arrow keys turn it, Shift with arrows moves it, plus and minus zoom, Enter picks the middle of the picture."></canvas>
+<svg id="over" aria-hidden="true"></svg>
+<div id="note"><div id="bad" role="alert" hidden></div><div id="say" role="status" hidden></div></div>
+</div>
+<aside id="side" aria-label="Model">
+<section><div class="row"><h2 id="count">Parts</h2><button id="all" hidden>Show all</button></div><ul id="parts"></ul></section>
+<section id="cut" hidden><div class="row"><h2>Section</h2><label>Axis <select id="axis"><option>X</option><option>Y</option><option>Z</option></select></label><button id="flip">Flip</button></div>
+<input type="range" id="at" min="0" max="1000" value="500" aria-label="Section position"><p id="atval"></p></section>
+<section id="dist" hidden><h2>Distance</h2><p id="distval" role="status"></p></section>
+<section><h2 id="who">Selection</h2><p id="hint">Click a part in the picture or the list to see its size and material.</p><dl id="facts"></dl></section>
+<section><h2>Controls</h2><p>Drag to turn, right-drag or two fingers to move, wheel or pinch to zoom. With the picture focused: arrows turn, Shift+arrows move, + and − zoom, Enter picks the middle.</p></section>
+</aside>
+@MODEL@
+<script>
+"use strict"
+const $=id=>document.getElementById(id), canvas=$("gl"), LENS=0.2, D=Math.PI/180
+const V={add:(a,b)=>[a[0]+b[0],a[1]+b[1],a[2]+b[2]],sub:(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]],mul:(a,k)=>[a[0]*k,a[1]*k,a[2]*k],
+dot:(a,b)=>a[0]*b[0]+a[1]*b[1]+a[2]*b[2],cross:(a,b)=>[a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]],len:a=>Math.hypot(...a),unit:a=>V.mul(a,1/(Math.hypot(...a)||1))}
+const num=x=>String(+(+x).toPrecision(5)), PATTERNS=["","carbon","brushed","knurl","grain","flakes"]
+
+// ---- State ----
+let model=null, version=0, selected=null, picked=null, points=[], hidden=new Set()
+let wire=false, cutOn=false, cutAxis=0, cutAt=0.5, cutFlip=false, measuring=false
+const cam={az:40,el:16,dist:10,at:[0,0,0]}
+
+function parse(buf){
+  const n=new DataView(buf).getUint32(0,true), m=JSON.parse(new TextDecoder().decode(new Uint8Array(buf,4,n)))
+  let at=4+n
+  m.lo=[1/0,1/0,1/0];m.hi=[-1/0,-1/0,-1/0]
+  for(const p of m.parts){
+    p.vert=new Uint16Array(buf,at,p.verts*6); at+=p.verts*12
+    p.wide=p.verts>65536
+    p.index=new (p.wide?Uint32Array:Uint16Array)(buf,at,p.tris*3); at+=Math.ceil(p.tris*3*(p.wide?4:2)/4)*4
+    p.size=V.sub(p.hi,p.lo)
+    for(let k=0;k<3;k++){m.lo[k]=Math.min(m.lo[k],p.lo[k]);m.hi[k]=Math.max(m.hi[k],p.hi[k])}
+  }
+  m.mid=V.mul(V.add(m.lo,m.hi),.5); m.r=V.len(V.sub(m.hi,m.lo))/2
+  return m
+}
+const shown=()=>model?model.parts.filter(p=>!hidden.has(p.name)):[]
+const cutPlane=()=>{ // Keeps points with dot(n,p)+d > 0.
+  if(!cutOn||!model)return [0,0,0,1]
+  const v=model.lo[cutAxis]+(model.hi[cutAxis]-model.lo[cutAxis])*cutAt, s=cutFlip?1:-1, q=[0,0,0,-s*v]
+  q[cutAxis]=s
+  return q
+}
+
+// ---- Camera: the same angles and lens as `bloody3d --view AROUND,UP` ----
+function axes(){
+  const a=cam.az*D,e=cam.el*D,right=[Math.cos(a),Math.sin(a),0],back=[Math.sin(a)*Math.cos(e),-Math.cos(a)*Math.cos(e),Math.sin(e)]
+  return {right,back,up:V.cross(back,right),toward:[Math.sin(a),-Math.cos(a),0]}
+}
+const eye=x=>V.add(cam.at,V.mul(x.back,cam.dist))
+function fit(parts){
+  if(!parts.length)return
+  const x=axes(),aspect=canvas.clientWidth/Math.max(1,canvas.clientHeight),wide=LENS*aspect*.9,tall=LENS*.86,c=[]
+  for(const p of parts)for(let i=0;i<8;i++)c.push([i&1?p.hi[0]:p.lo[0],i&2?p.hi[1]:p.lo[1],i&4?p.hi[2]:p.lo[2]])
+  let at=V.mul(c.reduce(V.add),1/c.length),dist=0
+  for(let k=0;k<6;k++){
+    dist=0
+    for(const q of c){const r=V.sub(q,at);dist=Math.max(dist,V.dot(r,x.back)+Math.max(Math.abs(V.dot(r,x.right))/wide,Math.abs(V.dot(r,x.up))/tall))}
+    let l=1/0,h=-1/0,b=1/0,t=-1/0
+    for(const q of c){const r=V.sub(q,at),z=dist-V.dot(r,x.back),u=V.dot(r,x.right)/z,v=V.dot(r,x.up)/z;l=Math.min(l,u);h=Math.max(h,u);b=Math.min(b,v);t=Math.max(t,v)}
+    at=V.add(at,V.add(V.mul(x.right,(l+h)/2*dist),V.mul(x.up,(b+t)/2*dist)))
+  }
+  cam.at=at;cam.dist=dist;draw()
+}
+function turn(dx,dy){cam.az=((cam.az+dx)%360+360)%360;cam.el=Math.max(-89,Math.min(89,cam.el+dy));draw()}
+function pan(dx,dy){const x=axes(),k=2*LENS*cam.dist/canvas.clientHeight;cam.at=V.add(cam.at,V.add(V.mul(x.right,-dx*k),V.mul(x.up,dy*k)));draw()}
+function zoom(k){if(!model)return;cam.dist=Math.max(model.r*.02,Math.min(model.r*60,cam.dist*k));draw()}
+
+// ---- GPU ----
+const SHARED=`#version 300 es
+precision highp float;precision highp int;precision highp sampler2DShadow;
+`
+const VERT=SHARED+`layout(location=0) in vec3 q;layout(location=1) in vec2 o;uniform mat4 view;uniform vec3 lo,size;out vec3 p;out vec3 n;
+void main(){p=lo+q*size;vec3 m=vec3(o,1.-abs(o.x)-abs(o.y));if(m.z<0.)m.xy=(1.-abs(m.yx))*vec2(m.x<0.?-1.:1.,m.y<0.?-1.:1.);n=normalize(m);gl_Position=view*vec4(p,1.);}`
+const DEPTH=SHARED+`in vec3 p;uniform vec4 cut;void main(){if(dot(cut.xyz,p)+cut.w<0.)discard;}`
+const LINE=SHARED+`in vec3 p;uniform vec4 cut;out vec4 c;void main(){if(dot(cut.xyz,p)+cut.w<0.)discard;c=vec4(.94,.93,.9,.2);}`
+const FULL=SHARED+`out vec2 uv;void main(){uv=vec2(gl_VertexID==1?3.:-1.,gl_VertexID==2?3.:-1.);gl_Position=vec4(uv,1.,1.);uv=uv*.5+.5;}`
+// How much of the sky a floor point loses to what stands above it.
+const CONTACT=SHARED+`in vec2 uv;uniform sampler2D low;out vec4 c;void main(){float s=0.,w=0.;for(int i=0;i<96;i++){float t=(float(i)+.5)/96.,a=float(i)*2.39996;float r=t*.16;
+float h=texture(low,uv+r*vec2(cos(a),sin(a))).r;float k=t/(1.+40.*t*t);w+=k;s+=k*(h<1.?1./(1.+pow(h/(r+.012),2.)):0.);}c=vec4(s/w);}`
+const LIGHT=SHARED+`uniform vec3 eye,mid,lp[4],lu[4],lv[4],ln[4],lc[4];uniform vec2 lh[4];uniform float ground,radius;uniform mat4 sun;uniform sampler2DShadow shade;out vec4 c;
+vec3 room(vec3 d){return mix(vec3(.16,.165,.175),vec3(.5,.52,.56),smoothstep(-.2,.9,d.z));}
+float band(float x,float h,float s){return .5*(tanh(clamp((x+h)/s,-9.,9.))-tanh(clamp((x-h)/s,-9.,9.)));}
+// Softboxes, room and floor as a surface of the given roughness mirrors them.
+vec3 mirror(vec3 p,vec3 r,float a){vec3 col=mix(vec3(.3,.305,.32),room(r),smoothstep(-.02-a,.02+a,r.z));
+for(int i=0;i<4;i++){float k=-dot(r,ln[i]);if(k<.01)continue;float t=dot(p-lp[i],ln[i])/k;if(t<0.)continue;vec3 q=p+r*t-lp[i];float s=t*(a*1.3+.006);col=mix(col,lc[i],band(dot(q,lu[i]),lh[i].x,s)*band(dot(q,lv[i]),lh[i].y,s));}return col;}
+float lit(vec3 p,vec3 n){vec4 q=sun*vec4(p+n*radius*.02,1.);vec3 u=q.xyz*.5+.5;if(any(lessThan(u.xy,vec2(0.)))||any(greaterThan(u.xy,vec2(1.))))return 1.;float s=0.,g=fract(52.98*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))))*6.283;
+for(int i=0;i<16;i++){float r=sqrt((float(i)+.5)/16.)*.035,a=float(i)*2.39996+g;s+=texture(shade,vec3(u.xy+r*vec2(cos(a),sin(a)),min(u.z-.004,1.)));}return s/16.;}
+vec3 soft(vec3 p,vec3 n,float key){vec3 e=mix(vec3(.26),vec3(.42,.43,.46),n.z*.5+.5);for(int i=0;i<4;i++){vec3 d=lp[i]-p;float z=dot(d,d);d/=sqrt(z);
+e+=lc[i]*4.*lh[i].x*lh[i].y*max(0.,-dot(d,ln[i]))*max(0.,dot(n,d))/(3.1416*z)*(i==0?key:mix(.45,1.,key));}return e;}
+vec3 show(vec3 x){float l=min(x.r,min(x.g,x.b));x-=l<.08?l-6.25*l*l:.04;float k=max(x.r,max(x.g,x.b));if(k>.76){float z=1.-.0576/(k-.52);x=mix(x*z/k,vec3(z),1.-1./(.15*(k-z)+1.));}
+x=clamp(x,0.,1.);return mix(1.055*pow(x,vec3(1./2.4))-.055,x*12.92,vec3(lessThan(x,vec3(.0031308))));}
+`
+const SOLID=LIGHT+`in vec3 p;in vec3 n;uniform vec4 cut;uniform vec3 base;uniform vec4 look;uniform float glow,pick,rep;uniform int kind;
+float hash(vec2 v){return fract(sin(dot(v,vec2(127.1,311.7)))*43758.5453);}
+float noise(vec2 v){vec2 i=floor(v),f=fract(v);f=f*f*(3.-2.*f);return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+vec2(1,1)),f.x),f.y);}
+void main(){if(dot(cut.xyz,p)+cut.w<0.)discard;
+if(!gl_FrontFacing){float h=step(.5,fract((gl_FragCoord.x+gl_FragCoord.y)/9.));c=vec4(show(mix(base*.7+.08,vec3(.5),h*.22)),1.);return;}
+vec3 N=normalize(n),v=normalize(eye-p),col=base;float metal=look.x,rough=look.y,coat=look.z,glass=look.w;vec3 C=N;
+if(kind>0){vec3 a=abs(N);vec3 T=a.x>max(a.y,a.z)?vec3(0,1,0):vec3(1,0,0),B=a.z>=max(a.x,a.y)?vec3(0,1,0):vec3(0,0,1);vec2 u=vec2(dot(p,T),dot(p,B))/rep;vec2 b=vec2(0);
+vec2 f=fwidth(u);float w=max(f.x,f.y);
+if(kind==1){vec2 g=u*4.;float s=mod(floor(g.x)+floor(g.y),4.);float k=1.-smoothstep(.1,.5,w*4.);b=(s<2.?vec2(0,fract(g.y)-.5):vec2(fract(g.x)-.5,0))*1.1*k;col*=mix(1.,s<2.?1.35:.75,k);}
+if(kind==2){float k=1.-smoothstep(.2,.7,w*9.);b.y=(noise(vec2(u.x*2.,u.y*40.))-.5)*.2*(1.-smoothstep(.2,.7,w*40.))+(noise(vec2(u.x*.7,u.y*9.))-.5)*.12*k;rough=min(1.,rough+.08);}
+if(kind==3){float k=1.-smoothstep(.2,.8,w);float x=sign(fract(u.x+u.y)-.5),y=sign(fract(u.x-u.y)-.5);b=vec2(x+y,x-y)*.35*k;}
+if(kind==4){float k=1.-smoothstep(.2,.8,w*3.);b=(vec2(noise(u*3.),noise(u*3.+17.))-.5)*.7*k;}
+if(kind==5){float k=1.-smoothstep(.2,.8,w*3.);vec2 i=floor(u*3.);b=(vec2(hash(i),hash(i+7.))-.5)*.5*k;}
+N=normalize(N+T*b.x+B*b.y);}
+float nv=max(dot(N,v),.02),a=rough*rough,key=lit(p,C);vec3 f0=mix(vec3(.04),col,metal);
+vec4 z=rough*vec4(-1.,-.0275,-.572,.022)+vec4(1.,.0425,1.04,-.04);float m=min(z.x*z.x,exp2(-9.28*nv))*z.x+z.y;vec2 ab=vec2(-1.04,1.04)*m+z.zw;
+float under=mix(1.,smoothstep(-.06*radius,.18*radius,p.z-ground),step(0.,-N.z)*.6);
+vec3 spec=mirror(p,reflect(-v,N),a)*(f0*ab.x+ab.y)*mix(.55,1.,key)*under;
+vec3 flat_=col*(1.-metal)*(1.-glass)*soft(p,N,key)*under;
+float cv=max(dot(C,v),0.),fc=coat*(.04+.96*pow(1.-cv,5.));
+vec3 o=(flat_+spec)*(1.-fc)+mirror(p,reflect(-v,C),.003)*fc*under+col*glow;
+o=mix(o,vec3(.94,.62,.1),pick*.55*pow(1.-cv,3.));
+float alpha=glass>.01?mix(1.,.1+.55*pow(1.-cv,3.)+.35*(1.-dot(col,vec3(.33))),glass):1.;
+vec3 s=show(o);c=vec4(glass>.01?s*max(alpha,dot(s,vec3(.33))):s,alpha);}`
+const FLOOR=LIGHT+`in vec2 uv;uniform vec3 fx,fy,fz;uniform sampler2D contact;uniform mat4 view;uniform vec2 half_;void main(){vec2 s=uv*2.-1.;vec3 d=normalize(fz+fx*s.x+fy*s.y);
+vec3 back=vec3(.27,.278,.295)*(1.-.22*dot(s,s)),o=back;gl_FragDepth=1.;
+if(d.z<-.0001&&eye.z>ground){vec3 p=eye+d*((ground-eye.z)/d.z);float far=smoothstep(1.3,4.5,length(p.xy-mid.xy)/radius);
+vec2 k=(p.xy-mid.xy)/half_*.5+.5;float ao=all(greaterThan(k,vec2(0.)))&&all(lessThan(k,vec2(1.)))?pow(1.-texture(contact,k).r,1.6):1.;
+vec3 n=vec3(0,0,1);float key=lit(p,n),f=.04+.96*pow(1.+d.z,5.);
+vec3 x=vec3(.2,.205,.215)*soft(p,n,key)*mix(.12,1.,ao)+mirror(p,reflect(d,n),.12)*f*.6*ao;o=mix(x,back,far);vec4 q=view*vec4(p,1.);if(far<1.)gl_FragDepth=clamp(q.z/q.w*.5+.5,0.,1.);}
+c=vec4(show(o)+(fract(sin(dot(gl_FragCoord.xy,vec2(12.99,78.23)))*43758.5)-.5)/255.,1.);}`
+
+let gl=null,prog={},shadowTex,shadowFb,lowTex,lowFb,contactTex,contactFb,blank,shadowKey=""
+const SUN=1024,LOW=512,CONTACT_SIZE=256
+function program(name,v,f){
+  const p=gl.createProgram()
+  for(const [type,src] of [[gl.VERTEX_SHADER,v],[gl.FRAGMENT_SHADER,f]]){const s=gl.createShader(type);gl.shaderSource(s,src);gl.compileShader(s);gl.attachShader(p,s);gl.deleteShader(s)}
+  gl.linkProgram(p)
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS)&&!gl.isContextLost())throw new Error(name+": "+(gl.getProgramInfoLog(p)||"")+gl.getAttachedShaders(p).map(s=>gl.getShaderInfoLog(s)).join(""))
+  const at={}
+  for(let i=gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS)-1;i>=0;i--){const u=gl.getActiveUniform(p,i),n=u.name.replace("[0]","");at[n]=gl.getUniformLocation(p,u.name)}
+  prog[name]={p,at}
+}
+function target(size,depth,compare){
+  const t=gl.createTexture(),f=gl.createFramebuffer()
+  gl.bindTexture(gl.TEXTURE_2D,t)
+  gl.texStorage2D(gl.TEXTURE_2D,1,depth?gl.DEPTH_COMPONENT16:gl.R8,size,size)
+  const soft=compare||!depth?gl.LINEAR:gl.NEAREST
+  for(const [k,v] of [[gl.TEXTURE_MIN_FILTER,soft],[gl.TEXTURE_MAG_FILTER,soft],[gl.TEXTURE_WRAP_S,gl.CLAMP_TO_EDGE],[gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE]])gl.texParameteri(gl.TEXTURE_2D,k,v)
+  if(compare)gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_COMPARE_MODE,gl.COMPARE_REF_TO_TEXTURE)
+  gl.bindFramebuffer(gl.FRAMEBUFFER,f)
+  gl.framebufferTexture2D(gl.FRAMEBUFFER,depth?gl.DEPTH_ATTACHMENT:gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0)
+  return [t,f]
+}
+function startGl(){
+  gl=canvas.getContext("webgl2",{antialias:true,alpha:false,powerPreference:"low-power"})
+  if(!gl){trouble("This browser cannot show 3D: WebGL 2 is missing or turned off.");return false}
+  prog={};shadowKey=""
+  program("solid",VERT,SOLID);program("depth",VERT,DEPTH);program("line",VERT,LINE);program("contact",FULL,CONTACT);program("floor",FULL,FLOOR)
+  ;[shadowTex,shadowFb]=target(SUN,true,true);[lowTex,lowFb]=target(LOW,true,false);[contactTex,contactFb]=target(CONTACT_SIZE,false,false)
+  blank=gl.createVertexArray()
+  gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LEQUAL)
+  return true
+}
+function upload(p){
+  p.vao=gl.createVertexArray();p.vb=gl.createBuffer();p.ib=gl.createBuffer();p.lines=null
+  gl.bindVertexArray(p.vao)
+  gl.bindBuffer(gl.ARRAY_BUFFER,p.vb);gl.bufferData(gl.ARRAY_BUFFER,p.vert,gl.STATIC_DRAW)
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.UNSIGNED_SHORT,true,12,0)
+  gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,2,gl.SHORT,true,12,8)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,p.ib);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,p.index,gl.STATIC_DRAW)
+}
+function dropLines(p){if(p.lines){gl.deleteBuffer(p.lines);gl.deleteVertexArray(p.lineVao);p.lines=null}}
+function unload(p){dropLines(p);gl.deleteBuffer(p.vb);gl.deleteBuffer(p.ib);gl.deleteVertexArray(p.vao)}
+function makeLines(p){
+  const n=p.index.length,out=new p.index.constructor(n*2)
+  for(let i=0,k=0;i<n;i+=3)for(let j=0;j<3;j++){out[k++]=p.index[i+j];out[k++]=p.index[i+(j+1)%3]}
+  p.lineVao=gl.createVertexArray();p.lines=gl.createBuffer()
+  gl.bindVertexArray(p.lineVao);gl.bindBuffer(gl.ARRAY_BUFFER,p.vb)
+  gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.UNSIGNED_SHORT,true,12,0)
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,p.lines);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,out,gl.STATIC_DRAW)
+}
+// Column-major matrices from three axes, an origin and a scale for each axis.
+function look(x,y,z,o,sx,sy,sz){return new Float32Array([x[0]*sx,y[0]*sy,z[0]*sz,0,x[1]*sx,y[1]*sy,z[1]*sz,0,x[2]*sx,y[2]*sy,z[2]*sz,0,-V.dot(x,o)*sx,-V.dot(y,o)*sy,-V.dot(z,o)*sz,1])}
+function use(name,view){const q=prog[name];gl.useProgram(q.p);if(view)gl.uniformMatrix4fv(q.at.view,false,view);if(q.at.cut)gl.uniform4fv(q.at.cut,cutPlane());return q.at}
+function place(at,p){gl.uniform3fv(at.lo,p.lo);gl.uniform3fv(at.size,p.size)}
+const kindOf=p=>p.wide?gl.UNSIGNED_INT:gl.UNSIGNED_SHORT
+function depthPass(fb,size,view,parts){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fb);gl.viewport(0,0,size,size);gl.clear(gl.DEPTH_BUFFER_BIT)
+  const at=use("depth",view)
+  for(const p of parts){place(at,p);gl.bindVertexArray(p.vao)
+    for(const g of p.groups)if(model.mats[g.mat].glass<.5)gl.drawElements(gl.TRIANGLES,g.count,kindOf(p),g.first*(p.wide?4:2))}
+}
+// The softboxes of the path tracer: right, toward the camera, up; width, height, color.
+const BOXES=[[[-.5,.5,2.6],3,1.7,[6.2,6.1,6]],[[-3,1.1,1.3],1,2.2,[5.6,5.8,6.2]],[[2.9,.4,1.2],.6,2.2,[6,5.6,5.1]],[[.8,-2.9,1.7],3,.7,[8,8,8.2]]]
+function softboxes(x){
+  const o={lp:[],lu:[],lv:[],ln:[],lc:[],lh:[]},r=model.r
+  for(const [q,w,h,c] of BOXES){
+    const d=V.mul(V.add(V.add(V.mul(x.right,q[0]),V.mul(x.toward,q[1])),[0,0,q[2]]),r),n=V.unit(V.mul(d,-1)),u=V.unit(V.cross([0,0,1],n)),v=V.cross(n,u)
+    o.lp.push(...V.add(model.mid,d));o.lu.push(...u);o.lv.push(...v);o.ln.push(...n);o.lc.push(...c);o.lh.push(w*r/2,h*r/2)
+  }
+  return o
+}
+let waiting=false
+function draw(){if(!waiting){waiting=true;requestAnimationFrame(()=>{waiting=false;render()})}}
+function render(){
+  if(!gl||gl.isContextLost())return
+  const dpr=Math.min(2,devicePixelRatio||1),w=Math.max(1,Math.round(canvas.clientWidth*dpr)),h=Math.max(1,Math.round(canvas.clientHeight*dpr))
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  if(!model){gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.clearColor(.42,.42,.44,1);gl.clear(gl.COLOR_BUFFER_BIT);overlay();return}
+  const x=axes(),o=eye(x),parts=shown(),r=model.r,aspect=w/h,lights=softboxes(x),plane=cutPlane()
+  const n=V.unit(V.sub(lights.lp.slice(0,3),model.mid)),su=V.unit(V.cross([0,0,1],n)),sv=V.cross(n,su),s=1/(r*1.02)
+  const sun=look(su,sv,n,model.mid,s,s,-s),half=[r*1.35,r*1.35],ground=model.lo[2]
+  const key=[cam.az.toFixed(2),plane,parts.map(p=>p.name)].join()
+  gl.disable(gl.BLEND);gl.depthMask(true)
+  if(key!==shadowKey){
+    shadowKey=key;gl.disable(gl.CULL_FACE)
+    depthPass(shadowFb,SUN,sun,parts)
+    // Seen from below, depth is the height of the lowest surface over the floor.
+    const low=look([1,0,0],[0,1,0],[0,0,1],[model.mid[0],model.mid[1],ground+r],1/half[0],1/half[1],1/r)
+    depthPass(lowFb,LOW,low,parts)
+    gl.bindFramebuffer(gl.FRAMEBUFFER,contactFb);gl.viewport(0,0,CONTACT_SIZE,CONTACT_SIZE)
+    use("contact");gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,lowTex)
+    gl.bindVertexArray(blank);gl.disable(gl.DEPTH_TEST);gl.drawArrays(gl.TRIANGLES,0,3);gl.enable(gl.DEPTH_TEST)
+  }
+  const reach=V.len(V.sub(o,model.mid)),near=Math.max(cam.dist*.01,(reach-r*1.05)*.9),far=reach+r*8
+  const view=look(x.right,x.up,x.back,o,1/(LENS*aspect),1/LENS,1)
+  // The depth and w rows of a perspective view.
+  const a=-(far+near)/(far-near),b=-2*far*near/(far-near)
+  for(let i=0;i<4;i++){const z=view[i*4+2];view[i*4+2]=a*z+(i===3?b:0);view[i*4+3]=-z}
+  const light=(name)=>{
+    const at=use(name,view)
+    gl.uniform3fv(at.eye,o);gl.uniform3fv(at.mid,model.mid);gl.uniform1f(at.ground,ground);gl.uniform1f(at.radius,r);gl.uniformMatrix4fv(at.sun,false,sun)
+    for(const k of ["lp","lu","lv","ln","lc"])gl.uniform3fv(at[k],lights[k])
+    gl.uniform2fv(at.lh,lights.lh)
+    gl.uniform1i(at.shade,0);gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,shadowTex)
+    return at
+  }
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);gl.viewport(0,0,w,h);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT)
+  let at=light("floor")
+  gl.uniform1i(at.contact,1);gl.activeTexture(gl.TEXTURE1);gl.bindTexture(gl.TEXTURE_2D,contactTex);gl.uniform2fv(at.half_,half)
+  gl.uniform3fv(at.fx,V.mul(x.right,LENS*aspect));gl.uniform3fv(at.fy,V.mul(x.up,LENS));gl.uniform3fv(at.fz,V.mul(x.back,-1))
+  gl.bindVertexArray(blank);gl.drawArrays(gl.TRIANGLES,0,3)
+  at=light("solid")
+  gl.cullFace(gl.BACK);if(cutOn)gl.disable(gl.CULL_FACE);else gl.enable(gl.CULL_FACE)
+  if(wire){gl.enable(gl.POLYGON_OFFSET_FILL);gl.polygonOffset(1,1)}
+  const group=(p,g)=>{
+    const m=model.mats[g.mat]
+    gl.uniform3fv(at.base,m.color);gl.uniform4f(at.look,m.metallic,Math.max(.03,m.roughness),m.coat,m.glass)
+    gl.uniform1f(at.glow,m.glow);gl.uniform1i(at.kind,Math.max(0,PATTERNS.indexOf(m.pattern)));gl.uniform1f(at.rep,m.pattern_size)
+    gl.drawElements(gl.TRIANGLES,g.count,kindOf(p),g.first*(p.wide?4:2))
+  }
+  const start=p=>{place(at,p);gl.uniform1f(at.pick,p.name===selected?1:0);gl.bindVertexArray(p.vao)}
+  const clear=[]
+  for(const p of parts){start(p);for(const g of p.groups){if(model.mats[g.mat].glass>.01)clear.push([p,g]);else group(p,g)}}
+  if(clear.length){
+    // shortcut: glass is sorted by part, not by triangle; needs per-pixel layers if nested glass looks wrong.
+    const away=p=>V.len(V.sub(V.mul(V.add(p.lo,p.hi),.5),o))
+    clear.sort((a,b)=>away(b[0])-away(a[0]))
+    gl.enable(gl.BLEND);gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);gl.depthMask(false)
+    for(const [p,g] of clear){start(p);group(p,g)}
+    gl.disable(gl.BLEND);gl.depthMask(true)
+  }
+  gl.disable(gl.POLYGON_OFFSET_FILL)
+  if(wire){
+    at=use("line",view);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA)
+    for(const p of parts){if(!p.lines)makeLines(p);place(at,p);gl.bindVertexArray(p.lineVao);gl.drawElements(gl.LINES,p.index.length*2,kindOf(p),0)}
+  }
+  overlay()
+}
+canvas.addEventListener("webglcontextlost",e=>e.preventDefault())
+canvas.addEventListener("webglcontextrestored",()=>{if(startGl()&&model)model.parts.forEach(upload);draw()})
+new ResizeObserver(draw).observe(canvas)
+
+// ---- Picking and measuring ----
+function screen(p){
+  const x=axes(),d=V.sub(p,eye(x)),z=-V.dot(d,x.back),h=canvas.clientHeight
+  return z>0?[canvas.clientWidth/2+V.dot(d,x.right)/z/LENS*h/2,h/2-V.dot(d,x.up)/z/LENS*h/2]:null
+}
+function pick(px,py){
+  const h=canvas.clientHeight,x=axes(),o=eye(x),cut=cutPlane()
+  const d=V.add(V.mul(x.back,-1),V.add(V.mul(x.right,(px-canvas.clientWidth/2)/h*2*LENS),V.mul(x.up,(h/2-py)/h*2*LENS)))
+  let best=null,far=1/0
+  for(const p of shown()){
+    // The ray moves into the part's stored 16-bit space, so nothing has to be unpacked.
+    const k=p.size.map(s=>65535/s),q=o.map((v,i)=>(v-p.lo[i])*k[i]),e=d.map((v,i)=>v*k[i])
+    let t0=0,t1=far
+    for(let i=0;i<3;i++){const u=-q[i]/e[i],v=(65535-q[i])/e[i];if(e[i]===0){if(q[i]<0||q[i]>65535)t1=-1}else{t0=Math.max(t0,Math.min(u,v));t1=Math.min(t1,Math.max(u,v))}}
+    if(t0>t1)continue
+    const I=p.index,P=p.vert
+    for(let i=0;i<I.length;i+=3){
+      const a=I[i]*6,b=I[i+1]*6,c=I[i+2]*6
+      const ax=P[a],ay=P[a+1],az=P[a+2],bx=P[b]-ax,by=P[b+1]-ay,bz=P[b+2]-az,cx=P[c]-ax,cy=P[c+1]-ay,cz=P[c+2]-az
+      const hx=e[1]*cz-e[2]*cy,hy=e[2]*cx-e[0]*cz,hz=e[0]*cy-e[1]*cx,det=bx*hx+by*hy+bz*hz
+      if(det===0)continue
+      const sx=q[0]-ax,sy=q[1]-ay,sz=q[2]-az,u=(sx*hx+sy*hy+sz*hz)/det
+      if(u<0||u>1)continue
+      const gx=sy*bz-sz*by,gy=sz*bx-sx*bz,gz=sx*by-sy*bx,v=(e[0]*gx+e[1]*gy+e[2]*gz)/det
+      if(v<0||u+v>1)continue
+      const t=(cx*gx+cy*gy+cz*gz)/det
+      if(t<=0||t>=far)continue
+      const at=V.add(o,V.mul(d,t))
+      if(V.dot(cut,at)+cut[3]<0)continue
+      far=t;best={part:p,tri:i,at}
+    }
+  }
+  if(best)best.mat=best.part.groups.find(g=>best.tri>=g.first&&best.tri<g.first+g.count).mat
+  return best
+}
+function corner(hit,px,py){ // A corner of the clicked triangle, if the click was close to it.
+  const p=hit.part;let near=12,out=hit.at
+  for(let k=0;k<3;k++){
+    const i=p.index[hit.tri+k]*6,q=[0,1,2].map(j=>p.lo[j]+p.vert[i+j]/65535*p.size[j]),s=screen(q),d=s?Math.hypot(s[0]-px,s[1]-py):1/0
+    if(d<near){near=d;out=q}
+  }
+  return out
+}
+function click(px,py){
+  if(!model)return
+  const hit=pick(px,py)
+  if(measuring){
+    if(!hit){say("Nothing there to measure. Click on the model.");return}
+    if(points.length===2)points=[]
+    points.push(corner(hit,px,py));measured();draw();return
+  }
+  choose(hit?hit.part.name:null,hit)
+}
+function measured(){
+  $("dist").hidden=!measuring&&!points.length
+  if(points.length<2){$("distval").textContent=points.length?"Now click the second point.":"Click two points on the model. Clicks near a corner snap to it.";return}
+  const d=V.sub(points[1],points[0])
+  $("distval").textContent=`${num(V.len(d))} apart. X ${num(Math.abs(d[0]))}, Y ${num(Math.abs(d[1]))}, Z ${num(Math.abs(d[2]))}`
+}
+function overlay(){
+  const s=$("over"),q=points.map(screen).filter(Boolean),make=(n,a,t)=>{const e=document.createElementNS("http://www.w3.org/2000/svg",n);for(const k in a)e.setAttribute(k,a[k]);if(t)e.textContent=t;s.append(e)}
+  s.replaceChildren()
+  if(q.length===2){make("line",{x1:q[0][0],y1:q[0][1],x2:q[1][0],y2:q[1][1]});make("text",{x:(q[0][0]+q[1][0])/2,y:(q[0][1]+q[1][1])/2-10},num(V.len(V.sub(points[1],points[0]))))}
+  for(const c of q)make("circle",{cx:c[0],cy:c[1],r:5})
+  if(measuring&&document.activeElement===canvas&&canvas.matches(":focus-visible")){const w=canvas.clientWidth/2,h=canvas.clientHeight/2;make("line",{x1:w-9,x2:w+9,y1:h,y2:h});make("line",{x1:w,x2:w,y1:h-9,y2:h+9})}
+}
+
+// ---- Panel ----
+let sayTimer=0
+function say(t,keep){$("say").textContent=t;$("say").hidden=!t;clearTimeout(sayTimer);if(t&&!keep)sayTimer=setTimeout(()=>say(""),4000)}
+function trouble(t){$("bad").textContent=t;$("bad").hidden=!t}
+function el(tag,cls,text,on){const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;if(on)e.onclick=on;return e}
+function listParts(){
+  const ul=$("parts");ul.replaceChildren()
+  $("count").textContent=!model?"Parts":model.parts.length===1?"1 part":model.parts.length+" parts"
+  for(const p of model?model.parts:[]){
+    const li=el("li"),box=el("input"),name=el("button","name",p.name,()=>choose(p.name)),only=el("button","act","Only",()=>{hidden=new Set(model.parts.filter(q=>q!==p).map(q=>q.name));marks();draw()}),near=el("button","act","Zoom",()=>{hidden.delete(p.name);marks();fit([p])})
+    box.type="checkbox";box.setAttribute("aria-label","Show "+p.name);only.setAttribute("aria-label","Show only "+p.name);near.setAttribute("aria-label","Zoom to "+p.name);name.title=p.name
+    box.onchange=()=>{box.checked?hidden.delete(p.name):hidden.add(p.name);marks();draw()}
+    li.append(box,name,only,near);p.row=li;ul.append(li)
+  }
+  marks()
+}
+function marks(){
+  for(const p of model?model.parts:[]){const off=hidden.has(p.name);p.row.className=(off?"off ":"")+(p.name===selected?"on":"");p.row.firstChild.checked=!off;p.row.children[1].setAttribute("aria-pressed",p.name===selected)}
+  $("all").hidden=!shown().length||shown().length===model.parts.length?!(model&&hidden.size):false
+}
+function choose(name,hit){
+  selected=name;picked=hit||null
+  const p=model&&model.parts.find(q=>q.name===name),dl=$("facts");dl.replaceChildren()
+  $("who").textContent=p?p.name:"Selection";$("hint").hidden=!!p
+  const fact=(k,v,color)=>{const d=el("dd","",null);if(color){const c=el("span","chip");c.style.background=color;d.append(c)}d.append(v);dl.append(el("dt","",k),d)}
+  if(p){
+    fact("Size",p.size.map(num).join(" × "));fact("Triangles",p.tris.toLocaleString("en"));fact("Volume",num(p.volume));fact("From",p.lo.map(num).join(", "));fact("To",p.hi.map(num).join(", "))
+    for(const i of picked?[picked.mat]:[...new Set(p.groups.map(g=>g.mat))]){
+      const m=model.mats[i],s=v=>Math.round(255*(v<=.0031308?v*12.92:1.055*v**(1/2.4)-.055))
+      const more=[["metallic",m.metallic],["roughness",m.roughness],["coat",m.coat],["glass",m.glass],["glow",m.glow]].filter(q=>q[1]>0).map(q=>q[0]+" "+num(q[1]))
+      if(m.pattern)more.push(m.pattern)
+      fact("Material",`${m.name||"default"}: ${more.join(", ")}`,`rgb(${m.color.map(s)})`)
+    }
+    if(picked)fact("Clicked at",picked.at.map(num).join(", "))
+  }
+  if(picked)$("facts").scrollIntoView({block:"nearest"})
+  marks();draw()
+}
+// Cuts away the half toward the camera, so the inside is what shows.
+function faceCut(){cutFlip=axes().back[cutAxis]<0;cutText();draw()}
+function cutText(){if(model)$("atval").textContent="XYZ"[cutAxis]+" = "+num(model.lo[cutAxis]+(model.hi[cutAxis]-model.lo[cutAxis])*cutAt)}
+const press=(id,on)=>$(id).setAttribute("aria-pressed",on)
+function toggleWire(){wire=!wire;press("wire",wire);if(!wire&&model&&gl)model.parts.forEach(dropLines);draw()}
+function toggleCut(){cutOn=!cutOn;press("section",cutOn);$("cut").hidden=!cutOn;faceCut()}
+function toggleMeasure(on=!measuring){measuring=on;press("measure",on);canvas.classList.toggle("measuring",on);if(!on)points=[];measured();draw()}
+function preset(v){[cam.az,cam.el]=v.split(",").map(Number);fit(shown())}
+async function copyView(){
+  const t=`--view ${Math.round(cam.az)%360},${Math.round(cam.el)}`
+  try{await navigator.clipboard.writeText(t);say("Copied "+t)}catch{say(t,true)}
+}
+$("wire").onclick=toggleWire;$("section").onclick=toggleCut;$("measure").onclick=()=>toggleMeasure();$("copy").onclick=copyView
+$("fit").onclick=()=>fit(shown());$("all").onclick=()=>{hidden.clear();marks();draw()}
+document.querySelectorAll("[data-view]").forEach(b=>b.onclick=()=>preset(b.dataset.view))
+$("axis").onchange=e=>{cutAxis=e.target.selectedIndex;faceCut()};$("flip").onclick=()=>{cutFlip=!cutFlip;draw()}
+$("at").oninput=e=>{cutAt=e.target.value/1000;cutText();draw()}
+
+// ---- Mouse, touch and keys ----
+const fingers=new Map();let moved=0
+canvas.oncontextmenu=e=>e.preventDefault()
+canvas.onpointerdown=e=>{canvas.setPointerCapture(e.pointerId);fingers.set(e.pointerId,[e.offsetX,e.offsetY]);if(fingers.size===1)moved=0;else moved=99}
+canvas.onpointermove=e=>{
+  const was=fingers.get(e.pointerId);if(!was)return
+  const now=[e.offsetX,e.offsetY],dx=now[0]-was[0],dy=now[1]-was[1];moved+=Math.abs(dx)+Math.abs(dy)
+  if(fingers.size===2){
+    const other=[...fingers].find(f=>f[0]!==e.pointerId)[1],gap=p=>Math.hypot(p[0]-other[0],p[1]-other[1])
+    pan(dx/2,dy/2);zoom(gap(was)/Math.max(1,gap(now)))
+  }else if(moved>4){if(e.buttons&6||e.shiftKey)pan(dx,dy);else turn(-dx*.4,dy*.4)}
+  fingers.set(e.pointerId,now)
+}
+canvas.onpointerup=e=>{const one=fingers.size===1;fingers.delete(e.pointerId);if(one&&moved<=4&&e.button===0)click(e.offsetX,e.offsetY)}
+canvas.onpointercancel=e=>fingers.delete(e.pointerId)
+canvas.addEventListener("wheel",e=>{e.preventDefault();zoom(Math.exp(Math.max(-.5,Math.min(.5,e.deltaY*(e.deltaMode?.04:.0015)))))},{passive:false})
+canvas.onfocus=canvas.onblur=()=>overlay()
+canvas.addEventListener("keydown",e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey)return
+  const s=e.shiftKey,k=e.key,go={ArrowLeft:[1,0],ArrowRight:[-1,0],ArrowUp:[0,1],ArrowDown:[0,-1]}[k]
+  if(go){s?pan(go[0]*30,go[1]*30):turn(go[0]*-5,go[1]*5)}
+  else if(k==="+"||k==="=")zoom(.87);else if(k==="-")zoom(1.15)
+  else if(k==="Enter")click(canvas.clientWidth/2,canvas.clientHeight/2)
+  else return
+  e.preventDefault()
+})
+addEventListener("keydown",e=>{
+  if(e.ctrlKey||e.metaKey||e.altKey||/^(INPUT|SELECT)$/.test(e.target.tagName))return
+  const k=e.key.toLowerCase(),v={1:"0,0",2:"90,0",3:"0,89",4:"32,32"}[k]
+  if(v)preset(v);else if(k==="f")fit(shown());else if(k==="w")toggleWire();else if(k==="s")toggleCut();else if(k==="m")toggleMeasure()
+  else if(k==="escape"){if(measuring)toggleMeasure(false);else choose(null)}
+})
+
+// ---- Loading ----
+function load(buf){
+  const next=parse(buf),first=!model
+  if(model&&gl)model.parts.forEach(unload)
+  model=next;shadowKey="";points=[]
+  if(gl&&!gl.isContextLost())model.parts.forEach(upload)
+  listParts();measured();cutText()
+  choose(model.parts.some(p=>p.name===selected)?selected:null)
+  if(first)fit(shown())
+}
+async function follow(){
+  let pause=1000
+  if(!document.hidden)try{
+    const slow=setTimeout(()=>say("Building the model…",true),400)
+    let r
+    try{r=await fetch("state");if(!r.ok)throw 0;r=await r.json()}finally{clearTimeout(slow)}
+    if(r.version!==version){const m=await fetch("model");if(!m.ok)throw 0;load(await m.arrayBuffer());version=r.version}
+    trouble(r.error?(model?"The script has an error. This is the last good version.\n":"The script has an error.\n")+r.error:"")
+    if($("say").textContent.startsWith("Building"))say("")
+  }catch{trouble("The bloody3d view server is not answering. Start it again to go on.");say("");pause=3000}
+  setTimeout(follow,pause)
+}
+try{startGl()}catch(e){gl=null;trouble("The 3D view could not start.\n"+e.message)}
+const inline=$("model")
+if(inline){
+  const text=inline.textContent;inline.remove()
+  const raw=atob(text),bytes=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)bytes[i]=raw.charCodeAt(i)
+  load(bytes.buffer)
+}else follow()
+</script>
+</body>
+</html>
+"##
